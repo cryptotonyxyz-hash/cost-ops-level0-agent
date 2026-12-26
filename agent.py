@@ -1,0 +1,2485 @@
+#!/usr/bin/env python3
+"""Cost Ops Level 0 Agent.
+
+A dependency-free prototype for Fly.io Hack-mas.
+
+The user enters only a business name; website and notes are optional.
+The agent researches independently: it fetches a supplied or discovered
+website, asks Gemini through the Sprites connector with Google Search
+grounding when supported (otherwise Gemini knowledge, labelled
+unverified), infers the workflow, estimates volume, minutes, wage and
+failure drivers as low/base/high ranges with rationale, and runs
+deterministic maths on every scenario with a 50% haircut. Manual cost
+inputs are optional overrides only.
+
+Safety defaults:
+- No message is sent.
+- No money is spent.
+- A supplied/discovered website is fetched read-only by default, then
+  classified before costing.
+- No cost model is produced for a non-operational site (for example a
+  personal portfolio), an unidentified business, or insufficient evidence.
+  Estimates are never presented as company data.
+- Narrative is opt-in (--narrative; --gemini kept as an alias) and only
+  enriches narrative text. All money maths stays deterministic and
+  auditable in this file. The narrative must cite sourced evidence and
+  must refuse to invent costs when cost_model is null; output that breaks
+  that rule is rejected and replaced with a deterministic cited summary.
+- Preferred model route: a DeepSeek (or any OpenAI-compatible Custom API)
+  Sprites connector. The credential lives in the connector, outside the
+  Sprite; this code only discovers the gateway base URL, either from
+  COST_OPS_CONNECTOR_GATEWAY_BASE_URL or by running the documented
+  `sprite-env connectors find <query> --json` inside the Sprite, and calls
+  it with no Authorization header. No DeepSeek key is asked for, read, or
+  stored by this code.
+- Gemini via Sprites connector gateway SPRITES_GEMINI_GATEWAY (default http://sprite.internal/v1/gateway/gemini/Am57Fr8X0f48ZWLPYBy6Dg); direct Gemini via GEMINI_API_KEY fallback in the environment. Never hard-code
+  any key here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass, field, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urljoin, urlparse
+
+
+# ---------------------------------------------------------------------------
+# Inputs and cost model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Inputs:
+    brand: str
+    website: str = ""
+    notes: str = ""
+    unit: str = "order"                 # order, applicant, booking, ticket...
+    volume_per_day: float = 350.0
+    operating_days_per_month: float = 26.0
+    manual_minutes_per_unit: float = 8.0
+    target_minutes_per_unit: float = 4.0
+    wage_per_hour: float = 2500.0       # currency units; sample uses naira
+    currency: str = "NGN"
+    failure_rate: float = 0.08          # share of units needing exception work
+    cost_per_failure: float = 1500.0
+    failure_reduction: float = 0.50     # optimized workflow cuts failures by this share
+    haircut: float = 0.50               # conservative discount on claimed saving
+    pilot_cost: float = 350000.0
+    # Names actually supplied by the caller (web/API/JSON). Defaults above
+    # exist only for the labelled fictional CLI sample / unit maths; the
+    # web/API gate refuses to cost from them.
+    supplied_fields: tuple[str, ...] = ()
+
+    def validate(self) -> None:
+        if not self.brand.strip():
+            raise ValueError("brand is required")
+        positives = {
+            "volume_per_day": self.volume_per_day,
+            "operating_days_per_month": self.operating_days_per_month,
+            "manual_minutes_per_unit": self.manual_minutes_per_unit,
+            "wage_per_hour": self.wage_per_hour,
+        }
+        for name, value in positives.items():
+            if value <= 0:
+                raise ValueError(f"{name} must be greater than 0")
+        if self.target_minutes_per_unit < 0:
+            raise ValueError("target_minutes_per_unit cannot be negative")
+        if self.target_minutes_per_unit > self.manual_minutes_per_unit:
+            raise ValueError("target minutes cannot exceed current manual minutes")
+        for name in ("failure_rate", "failure_reduction", "haircut"):
+            value = getattr(self, name)
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} must be between 0 and 1")
+        if self.cost_per_failure < 0 or self.pilot_cost < 0:
+            raise ValueError("costs cannot be negative")
+
+
+@dataclass
+class CostModel:
+    current_handling_per_unit: float
+    current_failure_per_unit: float
+    current_total_per_unit: float
+    optimized_handling_per_unit: float
+    optimized_failure_per_unit: float
+    optimized_total_per_unit: float
+    gross_saving_per_unit: float
+    conservative_saving_per_unit: float
+    units_per_month: float
+    current_monthly_cost: float
+    optimized_monthly_cost: float
+    gross_monthly_saving: float
+    conservative_monthly_saving: float
+    pilot_break_even_units: float | None
+    pilot_break_even_days: float | None
+    sensitivity: dict[str, dict[str, float]] = field(default_factory=dict)
+
+
+def build_cost_model(inp: Inputs) -> CostModel:
+    """Deterministic model. Every figure can be checked by hand.
+
+    current handling  = manual minutes / 60 * wage per hour
+    current failure   = failure rate * cost per failure
+    optimized handling = target minutes / 60 * wage per hour
+    optimized failure  = failure rate * (1 - failure reduction) * cost/failure
+    conservative saving = gross saving * (1 - haircut)
+    """
+    inp.validate()
+    cur_hand = inp.manual_minutes_per_unit / 60 * inp.wage_per_hour
+    cur_fail = inp.failure_rate * inp.cost_per_failure
+    opt_hand = inp.target_minutes_per_unit / 60 * inp.wage_per_hour
+    opt_fail = inp.failure_rate * (1 - inp.failure_reduction) * inp.cost_per_failure
+    cur_total = cur_hand + cur_fail
+    opt_total = opt_hand + opt_fail
+    gross_unit = cur_total - opt_total
+    conservative_unit = gross_unit * (1 - inp.haircut)
+    units_month = inp.volume_per_day * inp.operating_days_per_month
+
+    break_units = None
+    break_days = None
+    if conservative_unit > 0 and inp.pilot_cost > 0:
+        break_units = inp.pilot_cost / conservative_unit
+        break_days = break_units / inp.volume_per_day
+
+    sensitivity: dict[str, dict[str, float]] = {}
+    for label, volume_factor, saving_factor in (
+        ("low", 0.5, 0.5),
+        ("base", 1.0, 1.0),
+        ("high", 1.5, 1.5),
+    ):
+        sensitivity[label] = {
+            "units_per_month": units_month * volume_factor,
+            "conservative_saving_per_unit": conservative_unit * saving_factor,
+            "conservative_monthly_saving": units_month * volume_factor
+            * conservative_unit * saving_factor,
+        }
+
+    return CostModel(
+        current_handling_per_unit=cur_hand,
+        current_failure_per_unit=cur_fail,
+        current_total_per_unit=cur_total,
+        optimized_handling_per_unit=opt_hand,
+        optimized_failure_per_unit=opt_fail,
+        optimized_total_per_unit=opt_total,
+        gross_saving_per_unit=gross_unit,
+        conservative_saving_per_unit=conservative_unit,
+        units_per_month=units_month,
+        current_monthly_cost=cur_total * units_month,
+        optimized_monthly_cost=opt_total * units_month,
+        gross_monthly_saving=gross_unit * units_month,
+        conservative_monthly_saving=conservative_unit * units_month,
+        pilot_break_even_units=break_units,
+        pilot_break_even_days=break_days,
+        sensitivity=sensitivity,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Outside-in workflow mapping (Level 0)
+# ---------------------------------------------------------------------------
+
+WORKFLOW_TEMPLATES: dict[str, dict[str, Any]] = {
+    "logistics": {
+        "keywords": ("logistic", "delivery", "dispatch", "rider", "courier",
+                     "shipment", "parcel", "fulfil", "warehouse"),
+        "stages": ["Request received", "Price and availability checked",
+                   "Rider or driver assigned", "Pickup confirmed",
+                   "In transit updates", "Delivery confirmed",
+                   "Exception handled (no rider, delay, failed delivery)",
+                   "Payment reconciled"],
+        "leaks": ["No-rider and late-assignment exceptions handled by phone/chat",
+                  "Status scattered across chat, calls and spreadsheets",
+                  "Customers chase updates, creating repeat support work",
+                  "Failed deliveries discovered late, after cost is sunk"],
+        "optimized": ["One intake queue with required fields and zone",
+                      "Assignment exception desk: auto-flag unassigned after a time limit",
+                      "Rescue callback list ranked by age and value",
+                      "Customer status updates from one source of truth",
+                      "Daily exception report: cause, cost, owner"],
+    },
+    "recruitment": {
+        "keywords": ("recruit", "hiring", "applicant", "candidate", "jobs",
+                     "hr ", "payroll", "outsourcing"),
+        "stages": ["Application received", "Screened against role criteria",
+                   "Shortlisted", "Interview scheduled", "Client update sent",
+                   "Offer and onboarding", "Status reconciled across channels"],
+        "leaks": ["Applications split across portal, forms, email and job boards",
+                  "Duplicate applicants screened twice",
+                  "Stale roles keep collecting applications",
+                  "No single status, so staff re-check by hand"],
+        "optimized": ["One intake queue for every channel",
+                      "Duplicate detection before screening",
+                      "Deterministic fit score with reasons shown",
+                      "Stale-role expiry and applicant status updates",
+                      "Client proposal queue beside the applicant queue"],
+    },
+    "salon": {
+        "keywords": ("salon", "barber", "beauty", "spa", "hair", "nails",
+                     "booking", "appointment"),
+        "stages": ["Enquiry received", "Service and price confirmed",
+                   "Slot booked", "Reminder sent", "Service delivered",
+                   "Payment taken", "Follow-up and rebooking"],
+        "leaks": ["Price questions answered one by one in chat",
+                  "No-shows with no reminder or deposit rule",
+                  "Regulars not prompted to rebook",
+                  "Owner is the booking system"],
+        "optimized": ["Booking page with live price list and QR code",
+                      "Reminder before appointment, owner-approved",
+                      "Rebooking prompt timed to service cycle",
+                      "Owner dashboard for prices, products and bookings"],
+    },
+    "ecommerce": {
+        "keywords": ("shop", "store", "ecommerce", "e-commerce", "checkout",
+                     "cart", "marketplace", "orders"),
+        "stages": ["Order placed", "Payment confirmed", "Stock checked",
+                   "Packed", "Dispatched", "Delivered or returned",
+                   "Support and refunds"],
+        "leaks": ["Stock mismatches found after payment",
+                  "Manual order confirmation in chat",
+                  "Returns and refunds tracked by memory",
+                  "Repeat where-is-my-order support"],
+        "optimized": ["Stock check before payment capture",
+                      "Automatic order status updates",
+                      "Returns queue with reason codes",
+                      "Daily unfulfilled-order exception list"],
+    },
+    "food": {
+        "keywords": ("food", "restaurant", "kitchen", "meal", "grocery",
+                     "groceries", "menu"),
+        "stages": ["Order received", "Kitchen accepts", "Prepared",
+                   "Rider assigned", "Delivered", "Complaint or refund handled"],
+        "leaks": ["Rider assignment delays while food waits",
+                  "Menu or stock mismatch causing cancellations",
+                  "Refund decisions with no record"],
+        "optimized": ["Assignment timer with exception escalation",
+                      "Live menu availability",
+                      "Refund reason codes and daily cost report"],
+    },
+}
+
+GENERIC = {
+    "stages": ["Request received", "Checked and qualified", "Work assigned",
+               "Work done", "Customer updated", "Exception handled",
+               "Record closed and reconciled"],
+    "leaks": ["Work arrives through several channels with no single queue",
+              "Status lives in chat and memory",
+              "Exceptions found late, by the customer",
+              "Repeat questions answered by hand"],
+    "optimized": ["One intake queue with required fields",
+                  "Exception list ranked by age and value",
+                  "Status updates from one source of truth",
+                  "Daily report: volume, exceptions, cost, owner"],
+}
+
+SIGNAL_PATTERNS: dict[str, str] = {
+    "google forms": "Intake leaves the website for a Google Form",
+    "forms.gle": "Intake leaves the website for a Google Form",
+    "whatsapp": "WhatsApp is a visible intake or support channel",
+    "wa.me": "WhatsApp is a visible intake or support channel",
+    "instagram": "Instagram is a visible sales or support channel",
+    "spreadsheet": "Spreadsheet mentioned in notes: likely manual tracking",
+    "excel": "Spreadsheet mentioned in notes: likely manual tracking",
+    "manual": "Manual process mentioned in notes",
+    "phone": "Phone handling mentioned",
+    "no rider": "No-rider exceptions observed",
+    "delay": "Delays observed in outside data",
+    "complaint": "Customer complaints observed in outside data",
+    "review": "Public reviews available as evidence",
+}
+
+
+def _keyword_hits(text: str, keywords: tuple[str, ...]) -> list[str]:
+    lowered = f" {text.lower()} "
+    return [kw.strip() for kw in keywords if kw in lowered]
+
+
+def detect_workflow(text: str) -> tuple[str, dict[str, Any]]:
+    lowered = f" {text.lower()} "
+    best_name, best_score = "generic operations", 0
+    for name, template in WORKFLOW_TEMPLATES.items():
+        score = sum(1 for kw in template["keywords"] if kw in lowered)
+        if score > best_score:
+            best_name, best_score = name, score
+    if best_score == 0:
+        return best_name, GENERIC
+    return best_name, WORKFLOW_TEMPLATES[best_name]
+
+
+def detect_signals(text: str) -> list[str]:
+    lowered = text.lower()
+    return [label for needle, label in SIGNAL_PATTERNS.items() if needle in lowered]
+
+
+# Site classification gate. A cost model needs an operational business with
+# repeatable units (orders, bookings, applicants...). A personal portfolio,
+# blog, or a page we could not read is not that, and inventing volume/minutes
+# for it is exactly the hallucination this gate exists to prevent.
+PORTFOLIO_KEYWORDS = ("portfolio", "about me", "my projects", "my work",
+                      "resume", "résumé", "curriculum vitae", "hire me",
+                      "my skills", "selected work", "personal website",
+                      "i am a ", "i'm a ")
+PERSONAL_KEYWORDS = ("about me", "my projects", "my work", "resume",
+                     "hire me", "my skills", "selected work", "i am a ",
+                     "i'm a ", "my experience", "get in touch with me")
+CONTENT_KEYWORDS = ("blog", "newsletter", "latest posts", "articles",
+                    "subscribe", "podcast episodes")
+TRANSACTION_KEYWORDS = ("book now", "order now", "checkout", "add to cart",
+                        "request a quote", "get a quote", "our services",
+                        "price list", "pricing", "customers", "clients",
+                        "delivery area", "opening hours", "book a ",
+                        "place an order", "apply now")
+
+
+def classify_site(text: str, brand: str = "", website: str = "") -> dict[str, Any]:
+    """Classify fetched/observed text before any costing.
+
+    Returns site_type, operational (bool), evidence (matched phrases) and
+    workflow scores. Conservative: one stray keyword is not evidence.
+    """
+    combined = " ".join([brand, website, text])
+    workflow_scores = {
+        name: _keyword_hits(combined, template["keywords"])
+        for name, template in WORKFLOW_TEMPLATES.items()
+    }
+    best_workflow = max(workflow_scores, key=lambda n: len(workflow_scores[n]))
+    best_hits = workflow_scores[best_workflow]
+    portfolio_hits = _keyword_hits(combined, PORTFOLIO_KEYWORDS)
+    personal_hits = _keyword_hits(combined, PERSONAL_KEYWORDS)
+    content_hits = _keyword_hits(combined, CONTENT_KEYWORDS)
+    transaction_hits = _keyword_hits(combined, TRANSACTION_KEYWORDS)
+    word_count = len(text.split())
+
+    # Personal portfolio: the word portfolio plus first-person signals, or
+    # several first-person signals alone. An agency "portfolio" page with
+    # strong transactional/workflow evidence is not caught by this alone.
+    is_portfolio = (
+        ("portfolio" in portfolio_hits and len(personal_hits) >= 1)
+        or len(personal_hits) >= 3
+        # Brand/URL/notes explicitly say portfolio and nothing on the
+        # page evidences transactions or an operation (agency guard).
+        or ("portfolio" in portfolio_hits and not transaction_hits
+            and len(best_hits) == 0)
+        # Brand/URL explicitly say "portfolio" and the page shows no
+        # strong operation (thin SPA text often scores 1 stray keyword).
+        or ("portfolio" in f"{brand} {website}".lower()
+            and len(best_hits) < 2 and len(transaction_hits) < 3)
+    ) and len(best_hits) < 3
+    if is_portfolio:
+        return {"site_type": "personal portfolio", "operational": False,
+                "evidence": sorted(set(portfolio_hits + personal_hits)),
+                "workflow_scores": {k: len(v) for k, v in workflow_scores.items()},
+                "word_count": word_count,
+                "reason": "The site presents a person and their work, not a "
+                          "repeatable business operation with units to cost."}
+    if len(content_hits) >= 2 and len(best_hits) < 2 and not transaction_hits:
+        return {"site_type": "content / blog", "operational": False,
+                "evidence": content_hits,
+                "workflow_scores": {k: len(v) for k, v in workflow_scores.items()},
+                "word_count": word_count,
+                "reason": "The site publishes content; no operational "
+                          "workflow with repeatable units was evidenced."}
+    if len(best_hits) >= 2 or (len(best_hits) >= 1 and transaction_hits) \
+            or len(transaction_hits) >= 3:
+        site_type = best_workflow if best_hits else "operational business"
+        return {"site_type": site_type, "operational": True,
+                "evidence": sorted(set(best_hits + transaction_hits)),
+                "workflow_scores": {k: len(v) for k, v in workflow_scores.items()},
+                "word_count": word_count,
+                "reason": "Operational workflow evidence found on the site "
+                          "or in the supplied notes."}
+    return {"site_type": "unknown / insufficient evidence", "operational": False,
+            "evidence": sorted(set(best_hits + transaction_hits)),
+            "workflow_scores": {k: len(v) for k, v in workflow_scores.items()},
+            "word_count": word_count,
+            "reason": "Not enough evidence of an operational business with "
+                      "repeatable units to model honestly."}
+
+
+def _assert_public_url(url: str) -> None:
+    """Block SSRF: only http(s) to a public host may be fetched."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("website must be an http(s) URL")
+    host = parsed.hostname
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise ValueError(f"website host does not resolve: {host}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise ValueError("website resolves to a non-public address; refusing to fetch")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        _assert_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _html_to_text(raw_html: str) -> str:
+    text = re.sub(r"(?is)<(script|style).*?</\1>", " ", raw_html)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def fetch_page(url: str, timeout: float = 10.0,
+               max_bytes: int = 300_000) -> dict[str, Any]:
+    """One public page: text, title, headings, meta description, links."""
+    _assert_public_url(url)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "CostOpsLevel0Agent/0.3 (read-only teardown)"}
+    )
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    with opener.open(request, timeout=timeout) as response:  # noqa: S310
+        final_url = response.geturl()
+        raw = response.read(max_bytes).decode("utf-8", errors="ignore")
+    def _grab(pattern: str) -> list[str]:
+        return [_html_to_text(m) for m in
+                re.findall(pattern, raw, flags=re.I | re.S) if _html_to_text(m)]
+    titles = _grab(r"<title[^>]*>(.*?)</title>")
+    headings = _grab(r"<h[1-3][^>]*>(.*?)</h[1-3]>")[:20]
+    meta = re.findall(
+        r"<meta[^>]+(?:name|property)=[\"\'](?:description|og:description)[\"\']"
+        r"[^>]+content=[\"\']([^\"\']+)[\"\']", raw, flags=re.I)
+    links: list[dict[str, str]] = []
+    for href, label in re.findall(
+            r"<a[^>]+href=[\"\']([^\"\']+)[\"\'][^>]*>(.*?)</a>", raw,
+            flags=re.I | re.S):
+        links.append({"url": urljoin(final_url, html.unescape(href)),
+                      "label": _html_to_text(label)[:80]})
+    return {"url": final_url, "title": titles[0] if titles else "",
+            "headings": headings,
+            "meta_description": html.unescape(meta[0]).strip() if meta else "",
+            "text": _html_to_text(raw), "links": links}
+
+
+def fetch_website_text(url: str, timeout: float = 10.0,
+                       max_bytes: int = 300_000) -> str:
+    """Read-only fetch of a public page (default when a URL is supplied)."""
+    return fetch_page(url, timeout, max_bytes)["text"]
+
+
+# Public pages worth reading for a Level 0 teardown, in priority order.
+_PAGE_HINTS = ("about", "service", "pricing", "price", "contact", "faq",
+               "help", "how-it-works", "how", "booking", "book", "order",
+               "menu", "jobs", "careers", "team", "docs", "support")
+_PAGE_EXCLUDE = ("login", "sign-in", "signin", "sign-up", "signup",
+                 "register", "cart", "checkout", "admin", "account",
+                 "privacy", "terms", "cookie")
+
+
+def fetch_website_bundle(url: str, max_pages: int = 6,
+                         page_fetcher=fetch_page) -> dict[str, Any]:
+    """Homepage plus up to max_pages-1 same-host public detail pages.
+
+    Read-only, same host only, no login/checkout/admin paths. A failed
+    sub-page is recorded, not fatal; a failed homepage raises.
+    """
+    home = page_fetcher(url)
+    host = urlparse(home["url"]).hostname
+    candidates: list[tuple[int, str]] = []
+    seen = {home["url"].rstrip("/")}
+    for link in home.get("links", []):
+        target = link["url"].split("#")[0]
+        parsed = urlparse(target)
+        if parsed.scheme not in ("http", "https") or parsed.hostname != host:
+            continue
+        path = (parsed.path or "/").lower()
+        if target.rstrip("/") in seen or any(x in path for x in _PAGE_EXCLUDE):
+            continue
+        if path.endswith((".pdf", ".jpg", ".png", ".zip", ".mp4")):
+            continue
+        score = next((i for i, h in enumerate(_PAGE_HINTS)
+                      if h in path or h in link.get("label", "").lower()), None)
+        if score is None:
+            continue
+        seen.add(target.rstrip("/"))
+        candidates.append((score, target))
+    pages = [home]
+    errors: list[dict[str, str]] = []
+    for _, target in sorted(candidates)[:max_pages - 1]:
+        try:
+            pages.append(page_fetcher(target))
+        except Exception as exc:  # recorded as a gap, never invented over
+            errors.append({"url": target,
+                           "error": str(exc) or exc.__class__.__name__})
+    return {"pages": pages, "errors": errors,
+            "text": "\n".join(pg["text"] for pg in pages)}
+
+
+_EVIDENCE_KEYWORDS = (
+    "whatsapp", "google form", "forms.gle", "spreadsheet", "excel",
+    "phone", "call us", "book", "booking", "appointment", "order",
+    "delivery", "dispatch", "rider", "delay", "no rider", "price",
+    "pricing", "₦", "ngn", "opening hours", "review", "complaint",
+    "apply", "applicant", "checkout", "cart", "menu", "refund",
+    "portfolio", "about me", "my projects", "resume", "hire me",
+)
+
+
+def extract_evidence(pages: list[dict[str, Any]], notes: str = "",
+                     limit: int = 24) -> list[dict[str, str]]:
+    """Sourced evidence snippets. Every item names where it was seen."""
+    evidence: list[dict[str, str]] = []
+    seen: set[str] = set()
+    sources = [(pg["url"], " ".join([pg.get("title", ""),
+                                     pg.get("meta_description", ""),
+                                     " ".join(pg.get("headings", [])),
+                                     pg.get("text", "")]))
+               for pg in pages]
+    if notes.strip():
+        sources.append(("supplied notes", notes))
+    for source, text in sources:
+        for sentence in re.split(r"(?<=[.!?])\s+|\s{2,}", text):
+            snippet = sentence.strip()[:240]
+            lowered = snippet.lower()
+            if len(snippet) < 12 or snippet in seen:
+                continue
+            hits = [kw for kw in _EVIDENCE_KEYWORDS if kw in lowered]
+            if not hits:
+                continue
+            seen.add(snippet)
+            evidence.append({"source": source, "snippet": snippet,
+                             "signals": ", ".join(hits[:4])})
+            if len(evidence) >= limit:
+                return evidence
+    return evidence
+
+
+def extract_competitors(text: str) -> list[dict[str, str]]:
+    """Competitors only when explicitly evidenced, never guessed.
+
+    Recognises supplied phrasing like "competitor: X", "competitors: X, Y"
+    or "versus X" in notes/site text. Otherwise returns [] and the report
+    says no competitor was evidenced.
+    """
+    found: list[dict[str, str]] = []
+    for match in re.finditer(
+            r"competitors?\s*[:\-]\s*([^.;\n]+)", text, flags=re.I):
+        for name in re.split(r",|\band\b", match.group(1)):
+            name = name.strip(" .")
+            if 1 < len(name) <= 60:
+                found.append({"name": name,
+                              "basis": "explicitly named as a competitor "
+                                       "in supplied/public text"})
+    return found[:8]
+
+
+# ---------------------------------------------------------------------------
+# Independent estimation: ranges with rationale, never company data
+# ---------------------------------------------------------------------------
+
+# Workflow benchmark ranges used only when research/site evidence does not
+# pin a driver down. They are deliberately wide: the range IS the honesty.
+# volume/day, manual min, target min, wage/hr (NGN), failure rate,
+# cost/failure (NGN). Each is (low, base, high).
+ESTIMATE_BENCHMARKS: dict[str, dict[str, tuple[float, float, float]]] = {
+    "logistics": {
+        "volume_per_day": (50, 200, 600),
+        "manual_minutes_per_unit": (6, 8, 12),
+        "target_minutes_per_unit": (3, 4, 6),
+        "wage_per_hour": (1500, 2500, 4000),
+        "failure_rate": (0.04, 0.08, 0.15),
+        "cost_per_failure": (800, 1500, 3000)},
+    "recruitment": {
+        "volume_per_day": (20, 80, 250),
+        "manual_minutes_per_unit": (6, 10, 15),
+        "target_minutes_per_unit": (3, 5, 8),
+        "wage_per_hour": (2000, 3000, 5000),
+        "failure_rate": (0.05, 0.10, 0.20),
+        "cost_per_failure": (500, 1000, 2500)},
+    "salon": {
+        "volume_per_day": (5, 15, 40),
+        "manual_minutes_per_unit": (4, 7, 12),
+        "target_minutes_per_unit": (2, 3, 5),
+        "wage_per_hour": (1000, 1800, 3000),
+        "failure_rate": (0.05, 0.12, 0.25),
+        "cost_per_failure": (1000, 2500, 5000)},
+    "ecommerce": {
+        "volume_per_day": (20, 100, 400),
+        "manual_minutes_per_unit": (4, 7, 12),
+        "target_minutes_per_unit": (2, 3.5, 6),
+        "wage_per_hour": (1500, 2500, 4000),
+        "failure_rate": (0.03, 0.07, 0.15),
+        "cost_per_failure": (1000, 2000, 4000)},
+    "food": {
+        "volume_per_day": (100, 500, 1500),
+        "manual_minutes_per_unit": (3, 5, 9),
+        "target_minutes_per_unit": (1.5, 2.5, 5),
+        "wage_per_hour": (1200, 2000, 3500),
+        "failure_rate": (0.03, 0.06, 0.12),
+        "cost_per_failure": (800, 1500, 3000)},
+    "generic operations": {
+        "volume_per_day": (10, 50, 200),
+        "manual_minutes_per_unit": (5, 9, 15),
+        "target_minutes_per_unit": (2.5, 4.5, 8),
+        "wage_per_hour": (1500, 2500, 4000),
+        "failure_rate": (0.03, 0.08, 0.15),
+        "cost_per_failure": (800, 1500, 3000)},
+}
+_WORKFLOW_UNIT = {"logistics": "order", "recruitment": "applicant",
+                  "salon": "booking", "ecommerce": "order",
+                  "food": "order", "generic operations": "request"}
+_ESTIMATE_RATIONALE = {
+    "volume_per_day": "Daily repeatable units. Sized from public scale "
+                      "signals when found, otherwise the workflow "
+                      "benchmark range for a mid-size operator.",
+    "manual_minutes_per_unit": "Staff minutes one unit takes end to end "
+                               "today across intake, checking, chasing "
+                               "and reconciliation.",
+    "target_minutes_per_unit": "Pilot target after one intake queue and "
+                               "an exception desk remove repeat checking "
+                               "and chasing. A target, not a promise.",
+    "wage_per_hour": "Fully loaded staff cost per hour for the people "
+                     "doing this handling (pay, overhead, supervision).",
+    "failure_rate": "Share of units needing exception or rework handling: "
+                    "delays, duplicates, no-shows, refunds, failed units.",
+    "cost_per_failure": "Blended cost of one failure: rework time, "
+                        "refund/rescue cost and lost-customer risk.",
+}
+_ESTIMATE_CAPS = {
+    "volume_per_day": (0.1, 1_000_000), "manual_minutes_per_unit": (0.1, 480),
+    "target_minutes_per_unit": (0, 480), "wage_per_hour": (1, 1_000_000),
+    "failure_rate": (0, 1), "cost_per_failure": (0, 10_000_000)}
+
+
+def _scale_signals(text: str) -> dict[str, Any]:
+    """Public scale clues that can size volume without asking the user."""
+    lowered = text.lower()
+    signals: dict[str, Any] = {}
+    explicit = re.search(
+        r"(\d[\d,]*(?:\.\d+)?)\s*(?:orders|bookings|deliveries|applications|"
+        r"customers|clients|requests|tickets)\s*(?:per|a|/)\s*day", lowered)
+    if explicit:
+        signals["units_per_day"] = float(explicit.group(1).replace(",", ""))
+        signals["units_per_day_text"] = explicit.group(0)
+    for key, pattern in (
+            ("locations", r"(\d[\d,]*)\s*(?:locations|branches|stores|outlets|hubs)"),
+            ("employees", r"(\d[\d,]*)\s*(?:employees|staff|team members)"),
+            ("riders", r"(\d[\d,]*)\s*(?:riders|drivers|couriers)"),
+            ("reviews", r"(\d[\d,]*)\s*(?:reviews|ratings)")):
+        match = re.search(pattern, lowered)
+        if match:
+            signals[key] = float(match.group(1).replace(",", ""))
+            signals[key + "_text"] = match.group(0)
+    return signals
+
+
+def _valid_range(value: Any, field_name: str) -> tuple[float, float, float] | None:
+    try:
+        if isinstance(value, dict):
+            low, base, high = (float(value["low"]), float(value["base"]),
+                               float(value["high"]))
+        else:
+            low, base, high = (float(value[0]), float(value[1]),
+                               float(value[2]))
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+    floor, cap = _ESTIMATE_CAPS[field_name]
+    low, base, high = (min(max(low, floor), cap), min(max(base, floor), cap),
+                       min(max(high, floor), cap))
+    if not (low <= base <= high) or base <= 0 and field_name not in (
+            "target_minutes_per_unit", "failure_rate", "cost_per_failure"):
+        return None
+    return low, base, high
+
+
+def estimate_drivers(inp: Inputs, workflow: str, text: str,
+                     research: dict[str, Any] | None = None,
+                     ) -> tuple[Inputs, dict[str, Any], dict[str, Inputs]]:
+    """Estimate every cost driver as a range; overrides win exactly.
+
+    Returns (base inputs, estimates report, scenario inputs). Low scenario
+    is the conservative end (low volume/minutes/wage/failure, high target
+    minutes); high is the opposite. Deterministic maths then runs on all
+    three, so the saving is quoted as a range, not a point of false
+    precision.
+    """
+    research = research or {}
+    bench = ESTIMATE_BENCHMARKS.get(workflow,
+                                    ESTIMATE_BENCHMARKS["generic operations"])
+    signals = _scale_signals(" ".join(
+        [text, str(research.get("summary", "")),
+         " ".join(str(s) for s in research.get("scale_signals") or [])]))
+    research_estimates = research.get("estimates") or {}
+    mode = research.get("mode", "none")
+    estimates: dict[str, Any] = {}
+    ranges: dict[str, tuple[float, float, float]] = {}
+    for name in REQUIRED_COST_INPUTS:
+        low, base, high = bench[name]
+        basis = f"{workflow} workflow benchmark range"
+        rationale = _ESTIMATE_RATIONALE[name]
+        candidate = research_estimates.get(name)
+        candidate_range = _valid_range(
+            candidate.get("range", candidate) if isinstance(candidate, dict)
+            else candidate, name)
+        if candidate_range:
+            low, base, high = candidate_range
+            basis = ("Gemini research estimate, grounded in web sources"
+                     if mode == "grounded" else
+                     "Gemini knowledge estimate, UNVERIFIED")
+            if isinstance(candidate, dict) and candidate.get("rationale"):
+                rationale = str(candidate["rationale"])[:400]
+        if name == "volume_per_day" and not candidate_range and signals.get("units_per_day"):
+            seen = signals["units_per_day"]
+            low, base, high = seen * 0.5, seen, seen * 1.5
+            basis = (f"public scale signal: '{signals['units_per_day_text']}'"
+                     " (range is half to one-and-a-half times it)")
+        elif name == "volume_per_day" and not candidate_range and signals.get("locations"):
+            factor = min(signals["locations"], 20)
+            low, base, high = low * factor, base * factor, high * factor
+            basis = (f"benchmark scaled by public footprint: "
+                     f"'{signals['locations_text']}'")
+        overridden = name in inp.supplied_fields
+        if overridden:
+            value = float(getattr(inp, name))
+            low = base = high = value
+            basis = "manual override supplied by the user"
+        ranges[name] = (low, base, high)
+        estimates[name] = {
+            "low": low, "base": base, "high": high,
+            "basis": basis, "rationale": rationale,
+            "overridden": overridden,
+            "verified": False,
+            "note": "Estimate, not company data. Verify with the business.",
+        }
+    unit = inp.unit if "unit" in inp.supplied_fields else \
+        _WORKFLOW_UNIT.get(workflow, inp.unit)
+    base_inp = replace(
+        inp, unit=unit,
+        **{name: ranges[name][1] for name in REQUIRED_COST_INPUTS})
+    # Conservative low: least saving. Target minutes run opposite: the
+    # low-saving end keeps target minutes high.
+    low_inp = replace(
+        base_inp,
+        volume_per_day=ranges["volume_per_day"][0],
+        manual_minutes_per_unit=ranges["manual_minutes_per_unit"][0],
+        target_minutes_per_unit=min(
+            ranges["target_minutes_per_unit"][2],
+            ranges["manual_minutes_per_unit"][0]),
+        wage_per_hour=ranges["wage_per_hour"][0],
+        failure_rate=ranges["failure_rate"][0],
+        cost_per_failure=ranges["cost_per_failure"][0])
+    high_inp = replace(
+        base_inp,
+        volume_per_day=ranges["volume_per_day"][2],
+        manual_minutes_per_unit=ranges["manual_minutes_per_unit"][2],
+        target_minutes_per_unit=ranges["target_minutes_per_unit"][0],
+        wage_per_hour=ranges["wage_per_hour"][2],
+        failure_rate=ranges["failure_rate"][2],
+        cost_per_failure=ranges["cost_per_failure"][2])
+    # An override must hold in every scenario, target included.
+    for name in REQUIRED_COST_INPUTS:
+        if name in inp.supplied_fields:
+            value = float(getattr(inp, name))
+            low_inp = replace(low_inp, **{name: value})
+            high_inp = replace(high_inp, **{name: value})
+    if low_inp.target_minutes_per_unit > low_inp.manual_minutes_per_unit:
+        low_inp = replace(low_inp, target_minutes_per_unit=
+                          low_inp.manual_minutes_per_unit)
+    report = {
+        "method": "Independent estimate: public website/research evidence "
+                  "first, workflow benchmark ranges where evidence is "
+                  "thin. Every driver is a low/base/high range with "
+                  "rationale; manual inputs only override.",
+        "workflow": workflow, "unit": unit,
+        "scale_signals": signals, "drivers": estimates,
+        "research_mode": mode,
+    }
+    return base_inp, report, {"low": low_inp, "base": base_inp,
+                              "high": high_inp}
+
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+
+def money(value: float, currency: str) -> str:
+    symbol = {"NGN": "₦", "USD": "$", "GBP": "£", "EUR": "€"}.get(currency.upper(), "")
+    if symbol:
+        return f"{symbol}{value:,.2f}"
+    return f"{currency.upper()} {value:,.2f}"
+
+
+# Cost drivers that must be supplied explicitly in the web/API flow.
+# Without them any figure would be invented, so the agent asks instead.
+REQUIRED_COST_INPUTS = ("volume_per_day", "manual_minutes_per_unit",
+                        "target_minutes_per_unit", "wage_per_hour",
+                        "failure_rate", "cost_per_failure")
+_INPUT_QUESTIONS = {
+    "volume_per_day": "How many units (orders/bookings/applicants) per day, split by channel?",
+    "manual_minutes_per_unit": "How many staff minutes does one unit take today, end to end?",
+    "target_minutes_per_unit": "What minutes-per-unit target should the pilot aim for?",
+    "wage_per_hour": "What is the fully-loaded staff cost per hour?",
+    "failure_rate": "What share of units need exception/rework handling (0 to 1)?",
+    "cost_per_failure": "What does one failure cost: rework, refund, rescue, lost customer?",
+}
+
+
+def _level0_fields(inp: Inputs, pages: list[dict[str, Any]],
+                   outside_text: str,
+                   research: dict[str, Any] | None = None,
+                   ) -> dict[str, Any]:
+    """Evidence (sourced) kept strictly separate from inference/assumption."""
+    research = research or {}
+    evidence = extract_evidence(pages, inp.notes)
+    if research.get("mode") == "grounded":
+        for item in research.get("evidence") or []:
+            if isinstance(item, dict) and item.get("snippet"):
+                evidence.append({
+                    "source": str(item.get("source") or "Gemini grounded search"),
+                    "snippet": str(item["snippet"])[:240],
+                    "signals": "grounded research"})
+        for source in research.get("sources") or []:
+            if isinstance(source, dict) and source.get("url"):
+                evidence.append({
+                    "source": str(source["url"]),
+                    "snippet": str(source.get("title") or source["url"])[:240],
+                    "signals": "grounded source"})
+    competitors = extract_competitors(" ".join([inp.notes, outside_text]))
+    if not competitors and research.get("mode") == "grounded":
+        for item in research.get("competitors") or []:
+            if isinstance(item, dict) and item.get("name"):
+                competitors.append({
+                    "name": str(item["name"])[:60],
+                    "basis": "named in Gemini grounded research"
+                             + (f" ({item['source']})"
+                                if item.get("source") else "")})
+            elif isinstance(item, str) and item.strip():
+                competitors.append({
+                    "name": item.strip()[:60],
+                    "basis": "named in Gemini grounded research"})
+    return {
+        "pages_checked": [{"url": pg["url"], "title": pg.get("title", "")}
+                          for pg in pages],
+        "evidence": evidence[:32],
+        "competitors": competitors,
+        "competitors_note": "Competitors are listed only when explicitly "
+                            "named in public/supplied text or grounded "
+                            "research; none are guessed.",
+        "research": research or {
+            "mode": "none", "provider": None, "sources": [],
+            "summary": "", "identified": None, "operational": None,
+            "note": "No Gemini research was available for this run."},
+    }
+
+
+def _refusal_report(inp: Inputs, classification: dict[str, Any],
+                    reason: str, missing: list[str],
+                    fetch_error: str = "",
+                    pages: list[dict[str, Any]] | None = None,
+                    outside_text: str = "",
+                    research: dict[str, Any] | None = None) -> dict[str, Any]:
+    questions = []
+    if classification["site_type"] == "personal portfolio":
+        questions.insert(0, "Is there an operating business behind this site "
+                            "with repeatable units to cost, or is it a "
+                            "personal portfolio only?")
+    elif not classification["operational"]:
+        questions.insert(0, "What repeatable operation runs here (orders, "
+                            "bookings, applications), and where is it "
+                            "evidenced publicly?")
+    questions += [
+        "Where does work wait longest, and who notices first?",
+        "Which system is the current source of truth, if any?",
+        "Who owns exceptions today, and how are they reported?",
+    ]
+    return {
+        "brand": inp.brand,
+        "website": inp.website,
+        "status": "needs_qualification",
+        "cost_model": None,
+        "workflow_type": classification["site_type"],
+        "site_classification": classification,
+        "plain_verdict": "No cost model. " + reason,
+        "refusal_reason": reason,
+        **({"fetch_error": fetch_error} if fetch_error else {}),
+        "evidence_gaps": (
+            ["Website could not be read: " + fetch_error] if fetch_error else []
+        ) + (["No public pages were checked."] if not pages else [])
+        + (["Gemini research was unavailable or could not identify an "
+            "operational business from the name alone."]
+           if not (research or {}).get("identified") else []),
+        "missing_inputs": [],
+        "estimates": None,
+        "inputs": asdict(inp),
+        "evidence_signals": detect_signals(
+            " ".join([inp.brand, inp.website, inp.notes, outside_text])),
+        **_level0_fields(inp, pages or [], outside_text, research),
+        "workflow_inference": [],
+        "current_workflow": [],
+        "likely_cost_leaks": [],
+        "optimized_workflow": [],
+        "assumptions": [
+            "No cost model was built: no operational business with "
+            "repeatable units could be evidenced from the name, website, "
+            "notes or research. The agent estimates drivers only after "
+            "that gate; it does not invent a business to cost.",
+        ],
+        "qualification_questions": questions,
+        "pilot_plan": [],
+        "guardrails": [
+            "Outside data only until the business grants access.",
+            "No customer message is sent without human approval.",
+            "Assumptions are labelled; model figures are never presented as company data.",
+        ],
+    }
+
+
+def build_report(inp: Inputs, outside_text: str = "",
+                 website_fetched: bool = False, fetch_error: str = "",
+                 require_explicit_inputs: bool = False,
+                 pages: list[dict[str, Any]] | None = None,
+                 research: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Name-first teardown: research/classify, estimate ranges, then maths.
+
+    require_explicit_inputs is accepted for backwards compatibility and
+    ignored: manual drivers are optional overrides now, never a gate.
+    """
+    pages = pages or []
+    research = research or {}
+    if not inp.brand.strip():
+        raise ValueError("brand is required")
+    research_text = " ".join([
+        str(research.get("summary", "")),
+        " ".join(str(x.get("snippet", "")) if isinstance(x, dict) else str(x)
+                 for x in research.get("evidence") or []),
+        " ".join(str(x) for x in research.get("scale_signals") or []),
+        str(research.get("workflow_type", ""))])
+    combined = " ".join([inp.brand, inp.website, inp.notes, outside_text,
+                         research_text])
+    classification = classify_site(
+        " ".join([inp.notes, outside_text, research_text]),
+        inp.brand, inp.website)
+    # Research can identify an operation the keyword classifier missed.
+    research_workflow = str(research.get("workflow_type") or "").lower()
+    if (not classification["operational"]
+            and classification["site_type"] not in
+            ("personal portfolio", "content / blog")
+            and research.get("identified") and research.get("operational")):
+        site_type = research_workflow if research_workflow in \
+            WORKFLOW_TEMPLATES else "operational business"
+        classification = {
+            **classification, "site_type": site_type, "operational": True,
+            "reason": "Gemini research identified an operational business"
+                      + (" from grounded web sources."
+                         if research.get("mode") == "grounded" else
+                         " from model knowledge, UNVERIFIED.")}
+    if inp.website and fetch_error and not classification["operational"]:
+        return _refusal_report(
+            inp, classification,
+            f"The website could not be read ({fetch_error}) and research "
+            "could not identify an operational business from the name "
+            "alone. Check the name/URL or add a short note describing "
+            "the operation.", [], fetch_error=fetch_error, pages=pages,
+            outside_text=outside_text, research=research)
+    if not classification["operational"]:
+        return _refusal_report(inp, classification,
+                               classification["reason"], [],
+                               fetch_error=fetch_error, pages=pages,
+                               outside_text=outside_text, research=research)
+
+    workflow_name, template = detect_workflow(combined)
+    if classification["site_type"] in WORKFLOW_TEMPLATES:
+        workflow_name = classification["site_type"]
+        template = WORKFLOW_TEMPLATES[workflow_name]
+    elif research_workflow in WORKFLOW_TEMPLATES:
+        workflow_name = research_workflow
+        template = WORKFLOW_TEMPLATES[workflow_name]
+    base_inp, estimates, scenario_inputs = estimate_drivers(
+        inp, workflow_name, combined, research)
+    scenarios = {label: asdict(build_cost_model(s_inp))
+                 for label, s_inp in scenario_inputs.items()}
+    model = scenarios["base"]
+    # Sensitivity is now the real low/base/high scenario maths, not a
+    # made-up factor applied to the base case.
+    model["sensitivity"] = {
+        label: {"units_per_month": scenarios[label]["units_per_month"],
+                "conservative_saving_per_unit":
+                    scenarios[label]["conservative_saving_per_unit"],
+                "conservative_monthly_saving":
+                    scenarios[label]["conservative_monthly_saving"]}
+        for label in ("low", "base", "high")}
+    model["scenarios"] = {**scenarios, "base": dict(scenarios["base"])}
+    signals = detect_signals(combined)
+    drivers = estimates["drivers"]
+    def _driver_line(name: str, fmt: str = "{:g}") -> str:
+        d = drivers[name]
+        return (f"{name}: low {fmt.format(d['low'])}, base "
+                f"{fmt.format(d['base'])}, high {fmt.format(d['high'])}. "
+                f"Basis: {d['basis']}. {d['rationale']}")
+    gaps = []
+    if fetch_error:
+        gaps.append("Supplied website could not be read: " + fetch_error)
+    if not pages:
+        gaps.append("No public website pages were checked; classification "
+                    "rests on research and/or supplied notes.")
+    if research.get("mode") == "knowledge_unverified":
+        gaps.append("Gemini research is model knowledge, UNVERIFIED by "
+                    "web sources. Treat identification and estimates as "
+                    "provisional until checked.")
+    elif research.get("mode") in (None, "none"):
+        gaps.append("Gemini research unavailable; estimates use website/"
+                    "notes evidence plus workflow benchmark ranges.")
+    if not extract_competitors(" ".join([inp.notes, outside_text])) and \
+            not (research.get("mode") == "grounded"
+                 and research.get("competitors")):
+        gaps.append("No competitor was evidenced publicly; none compared.")
+    return {
+        "brand": inp.brand,
+        "website": inp.website,
+        "status": "modelled",
+        "plain_verdict": (
+            "Operational workflow evidenced. Cost drivers were estimated "
+            "independently as low/base/high ranges (see estimates), "
+            "deterministic maths ran on each scenario, and a 50% haircut "
+            "was applied. Figures are an outside-in model, not company "
+            "data."),
+        "evidence_gaps": gaps,
+        "missing_inputs": [],
+        "site_classification": classification,
+        "workflow_type": workflow_name,
+        "inputs": asdict(base_inp),
+        "supplied_overrides": [f for f in REQUIRED_COST_INPUTS
+                               if f in inp.supplied_fields],
+        "estimates": estimates,
+        "evidence_signals": signals,
+        **_level0_fields(inp, pages, outside_text, research),
+        "workflow_inference": [
+            {"stage": stage,
+             "basis": "inference from workflow type + public/research "
+                      "evidence; confirm with the team"}
+            for stage in template["stages"]],
+        "current_workflow": template["stages"],
+        "likely_cost_leaks": template["leaks"],
+        "optimized_workflow": template["optimized"],
+        "cost_model": model,
+        "assumptions": [
+            _driver_line("volume_per_day"),
+            _driver_line("manual_minutes_per_unit"),
+            _driver_line("target_minutes_per_unit"),
+            _driver_line("wage_per_hour"),
+            _driver_line("failure_rate", "{:.1%}"),
+            _driver_line("cost_per_failure"),
+            f"Operating days: {base_inp.operating_days_per_month:g} per "
+            "month. Currency: " + base_inp.currency + ".",
+            f"Optimized workflow cuts failures by "
+            f"{base_inp.failure_reduction:.0%} (pilot target assumption).",
+            f"A {base_inp.haircut:.0%} haircut is applied to gross saving "
+            "in every scenario before any headline figure is quoted, "
+            "because outside-in models overstate.",
+            "No internal company data was used. Every estimate above must "
+            "be qualified with the business before quoting it as real; "
+            "any driver can be overridden with a known figure and the "
+            "maths re-runs deterministically.",
+        ],
+        "qualification_questions": [
+            f"Confirm the estimated volume: about "
+            f"{drivers['volume_per_day']['base']:g} {base_inp.unit}s per "
+            "day, split by channel?",
+            f"Confirm handling time: about "
+            f"{drivers['manual_minutes_per_unit']['base']:g} staff minutes "
+            f"per {base_inp.unit} today, end to end?",
+            "Where does work wait longest, and who notices first?",
+            "What does one failure actually cost: rework, refund, "
+            "rescue, lost customer?",
+            "Which system is the current source of truth, if any?",
+            "Who owns exceptions today, and how are they reported?",
+        ],
+        "pilot_plan": [
+            "Days 1-3: confirm volume, channel split, manual minutes, "
+            "wage and failure cost with the team. Replace every estimate "
+            "with a measured figure and re-run the model.",
+            "Days 4-7: one intake queue for one segment or hub only. "
+            "Required fields, duplicate check, status in one place.",
+            "Days 8-11: exception desk. Auto-flag anything waiting past "
+            "the agreed limit, ranked by age and value, human approves "
+            "every customer message.",
+            "Days 12-14: measure minutes per unit, failure rate and "
+            "exception age against the baseline. Report low/base/high "
+            "and haircut figures side by side.",
+            "Kill rule: if confirmed volume or failure cost makes "
+            "break-even longer than 90 days, stop and say so plainly.",
+            "Scale rule: expand only if the pilot beats the conservative "
+            "(low scenario, haircut) saving, not the gross saving.",
+        ],
+        "guardrails": [
+            "Outside data only until the business grants access.",
+            "No customer message is sent without human approval.",
+            "Estimates are labelled with ranges and rationale; model "
+            "figures are never presented as company data.",
+        ],
+    }
+
+
+def _evidence_lines(report: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if report.get("pages_checked"):
+        lines += ["", "## Public pages checked"]
+        lines += [f"- {pg['url']}" + (f" ({pg['title']})" if pg.get("title") else "")
+                  for pg in report["pages_checked"]]
+    lines += ["", "## Evidence (sourced, not assumption)"]
+    if report.get("evidence"):
+        lines += [f"- [{e['source']}] {e['snippet']}"
+                  for e in report["evidence"]]
+    else:
+        lines.append("- No sourced evidence snippets yet.")
+    lines += ["", "## Competitors"]
+    if report.get("competitors"):
+        lines += [f"- {c['name']} ({c['basis']})"
+                  for c in report["competitors"]]
+    else:
+        lines.append("- None evidenced in public/supplied text or "
+                     "grounded research, so none are named or compared. "
+                     "Guessing competitors would be invention.")
+    return lines
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    inp = Inputs(**report["inputs"])
+    if not report.get("cost_model"):
+        cls = report.get("site_classification", {})
+        lines = [f"# Level 0 cost teardown: {report['brand']}", ""]
+        if report.get("website"):
+            lines.append(f"Website: {report['website']}")
+        lines += [
+            f"Site classification: {cls.get('site_type', report.get('workflow_type', 'unknown'))}",
+            "",
+            "## Plain verdict",
+            "No cost model. " + report.get("refusal_reason", ""),
+            "",
+            "Inventing volume, minutes or failure costs here would produce "
+            "invented savings, so the agent stops and asks instead.",
+        ]
+        if cls.get("evidence"):
+            lines += ["", "## Evidence seen",
+                      *[f"- {e}" for e in cls["evidence"]]]
+        lines += _evidence_lines(report)
+        research = report.get("research") or {}
+        if research.get("summary"):
+            lines += ["", "## Research",
+                      f"Mode: {research.get('mode')} - {research.get('note', '')}",
+                      research["summary"]]
+        lines += ["", "## Qualification questions",
+                  *[f"- {q}" for q in report["qualification_questions"]],
+                  "", "## Guardrails",
+                  *[f"- {g}" for g in report["guardrails"]], ""]
+        return "\n".join(lines)
+    m = report["cost_model"]
+    cur = inp.currency
+    lines: list[str] = []
+    add = lines.append
+    add(f"# Level 0 cost teardown: {report['brand']}")
+    add("")
+    if report["website"]:
+        add(f"Website: {report['website']}")
+    add(f"Workflow type detected: {report['workflow_type']}")
+    cls = report.get("site_classification", {})
+    if cls:
+        add(f"Site classification: {cls.get('site_type')} "
+            f"(evidence: {', '.join(cls.get('evidence', [])) or 'notes'})")
+    add("")
+    add("## Plain verdict")
+    scen = m.get("scenarios") or {}
+    add(
+        f"Estimated current cost (base) is {money(m['current_total_per_unit'], cur)} per {inp.unit}. "
+        f"Optimized target is {money(m['optimized_total_per_unit'], cur)} per {inp.unit}. "
+        f"Gross saving {money(m['gross_saving_per_unit'], cur)} per {inp.unit}; after a "
+        f"{inp.haircut:.0%} haircut, conservative saving is "
+        f"{money(m['conservative_saving_per_unit'], cur)} per {inp.unit}, about "
+        f"{money(m['conservative_monthly_saving'], cur)} per month at "
+        f"{m['units_per_month']:,.0f} {inp.unit}s. Across low/base/high "
+        f"estimate scenarios the conservative monthly saving ranges "
+        f"{money(scen.get('low', m)['conservative_monthly_saving'], cur)} to "
+        f"{money(scen.get('high', m)['conservative_monthly_saving'], cur)}. "
+        "Drivers were estimated independently (ranges and rationale "
+        "below); this is an outside-in model, not company data."
+    )
+    research = report.get("research") or {}
+    if research.get("summary") or research.get("sources"):
+        add("")
+        add("## Independent research")
+        add(f"Mode: {research.get('mode')} - {research.get('note', '')}")
+        if research.get("summary"):
+            add(research["summary"])
+        for source in research.get("sources") or []:
+            add(f"- Source: {source.get('title', '')} {source.get('url', '')}")
+    estimates = report.get("estimates") or {}
+    if estimates.get("drivers"):
+        add("")
+        add("## Estimated cost drivers (low / base / high)")
+        add(estimates.get("method", ""))
+        for name, d in estimates["drivers"].items():
+            add(f"- {name}: {d['low']:g} / {d['base']:g} / {d['high']:g}"
+                + (" (manual override)" if d.get("overridden") else "")
+                + f". Basis: {d['basis']}. {d['rationale']}")
+    if m["pilot_break_even_units"]:
+        add(
+            f"A {money(inp.pilot_cost, cur)} pilot breaks even after about "
+            f"{m['pilot_break_even_units']:,.0f} {inp.unit}s "
+            f"({m['pilot_break_even_days']:.1f} days at modelled volume) on conservative saving."
+        )
+    add("")
+    add("## Evidence signals from outside data")
+    if report["evidence_signals"]:
+        lines.extend(f"- {s}" for s in report["evidence_signals"])
+    else:
+        add("- None detected yet. Add website text or notes: channels, forms, reviews, delays.")
+    add("")
+    lines.extend(_evidence_lines(report))
+    add("")
+    add("## Workflow inference (inferred, confirm with team)")
+    add("Stages below are inferred from the workflow type and the evidence "
+        "above. They are not observed internal process.")
+    add("")
+    add("## Current workflow map")
+    lines.extend(f"{i}. {stage}" for i, stage in enumerate(report["current_workflow"], 1))
+    add("")
+    add("## Likely cost leaks")
+    lines.extend(f"- {leak}" for leak in report["likely_cost_leaks"])
+    add("")
+    add("## Cost model (base scenario), with rationale")
+    add(f"- Current handling: {inp.manual_minutes_per_unit:g} min / 60 x "
+        f"{money(inp.wage_per_hour, cur)}/hour = {money(m['current_handling_per_unit'], cur)} per {inp.unit}.")
+    add(f"- Current failure cost: {inp.failure_rate:.0%} x {money(inp.cost_per_failure, cur)} "
+        f"= {money(m['current_failure_per_unit'], cur)} per {inp.unit}.")
+    add(f"- Current total: {money(m['current_total_per_unit'], cur)} per {inp.unit}, "
+        f"{money(m['current_monthly_cost'], cur)} per month.")
+    add(f"- Optimized handling: {inp.target_minutes_per_unit:g} min / 60 x "
+        f"{money(inp.wage_per_hour, cur)}/hour = {money(m['optimized_handling_per_unit'], cur)} per {inp.unit}.")
+    add(f"- Optimized failure cost: {inp.failure_rate:.0%} x (1 - {inp.failure_reduction:.0%}) x "
+        f"{money(inp.cost_per_failure, cur)} = {money(m['optimized_failure_per_unit'], cur)} per {inp.unit}.")
+    add(f"- Optimized total: {money(m['optimized_total_per_unit'], cur)} per {inp.unit}, "
+        f"{money(m['optimized_monthly_cost'], cur)} per month.")
+    add(f"- Gross saving: {money(m['gross_saving_per_unit'], cur)} per {inp.unit}. "
+        f"Conservative saving after {inp.haircut:.0%} haircut: "
+        f"{money(m['conservative_saving_per_unit'], cur)} per {inp.unit}, "
+        f"{money(m['conservative_monthly_saving'], cur)} per month.")
+    add("")
+    add("### Low / base / high stress scenarios (all drivers move together; conservative monthly saving, haircut applied)")
+    for label in ("low", "base", "high"):
+        s = m["sensitivity"][label]
+        add(f"- {label}: {money(s['conservative_monthly_saving'], cur)} per month "
+            f"at {s['units_per_month']:,.0f} {inp.unit}s.")
+    add("")
+    add("## Assumptions")
+    lines.extend(f"- {a}" for a in report["assumptions"])
+    add("")
+    add("## Optimized workflow")
+    lines.extend(f"- {step}" for step in report["optimized_workflow"])
+    add("")
+    add("## Qualification questions before quoting this as real")
+    lines.extend(f"- {q}" for q in report["qualification_questions"])
+    add("")
+    add("## 14-day pilot plan")
+    lines.extend(f"- {step}" for step in report["pilot_plan"])
+    add("")
+    add("## Guardrails")
+    lines.extend(f"- {g}" for g in report["guardrails"])
+    add("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Optional model narrative (never touches the maths)
+#
+# Provider order (COST_OPS_MODEL_PROVIDER=auto, the default):
+#   1. Google Gemini via the connected Sprites connector gateway
+#      (SPRITES_GEMINI_GATEWAY, default documented below; no key in code).
+#   2. DeepSeek / OpenAI-compatible Custom API via a Sprites connector.
+#      The key lives in the connector, outside the Sprite. This code only
+#      needs the gateway base URL: from COST_OPS_CONNECTOR_GATEWAY_BASE_URL
+#      if the operator set it, otherwise discovered inside the Sprite with
+#      the documented `sprite-env connectors find <query> --json`
+#      (https://docs.fly.io/sprites/sprites-2/connectors). Calls go to
+#      <gateway_base_url>/chat/completions with NO Authorization header;
+#      the gateway authenticates the Sprite and attaches the credential.
+#   3. Gemini direct, if GEMINI_API_KEY is set in the environment.
+#   4. A deterministic, evidence-cited summary written by this file, so the
+#      demo always works and never invents a figure.
+# COST_OPS_MODEL_PROVIDER=sprites-gemini|deepseek|gemini|none forces one route.
+# ---------------------------------------------------------------------------
+
+_CONNECTOR_GATEWAY_HOSTS = ("sprite.internal", "api.sprites.dev")
+_discovery_cache: dict[str, Any] = {}
+
+
+def _valid_gateway_url(url: str, *, operator_supplied: bool) -> bool:
+    parsed = urlparse(url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if operator_supplied:
+        return True  # operator explicitly configured this base URL
+    # Discovered URLs must be the documented Sprites gateway hosts.
+    return parsed.hostname in _CONNECTOR_GATEWAY_HOSTS
+
+
+def _gateway_from_find_result(data: Any) -> str | None:
+    """Extract gateway_base_url from a `connectors find --json` result."""
+    if not isinstance(data, dict):
+        return None
+    entries = []
+    if isinstance(data.get("connector"), dict):
+        entries.append((data.get("match"), data["connector"]))
+    for cand in data.get("candidates") or []:
+        if isinstance(cand, dict) and isinstance(cand.get("connector"), dict):
+            entries.append((cand.get("match"), cand["connector"]))
+    for match, conn in entries:
+        url = str(conn.get("gateway_base_url") or "").strip().rstrip("/")
+        if match == "connected" and url and _valid_gateway_url(
+                url, operator_supplied=False):
+            return url
+    return None
+
+
+def discover_connector_gateway(runner=None) -> str | None:
+    """Find a connected DeepSeek/Custom API connector gateway, or None.
+
+    Env override first (no key involved, just a URL), then the documented
+    in-Sprite discovery command. Result is cached for the process; set
+    COST_OPS_CONNECTOR_DISCOVERY=off to skip the subprocess entirely.
+    """
+    env_url = os.environ.get(
+        "COST_OPS_CONNECTOR_GATEWAY_BASE_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url if _valid_gateway_url(
+            env_url, operator_supplied=True) else None
+    if os.environ.get("COST_OPS_CONNECTOR_DISCOVERY", "").strip().lower() \
+            in ("off", "0", "false", "no"):
+        return None
+    if "gateway" in _discovery_cache:
+        return _discovery_cache["gateway"]
+    queries = [q.strip() for q in os.environ.get(
+        "COST_OPS_CONNECTOR_QUERIES",
+        "deepseek,api.deepseek.com,custom_api").split(",") if q.strip()]
+    binary = shutil.which("sprite-env") or (
+        "/.sprite/bin/sprite-env"
+        if os.path.exists("/.sprite/bin/sprite-env") else None)
+    gateway = None
+    if binary:
+        run = runner or (lambda cmd: subprocess.run(
+            cmd, capture_output=True, text=True, timeout=15))
+        for query in queries:
+            try:
+                proc = run([binary, "connectors", "find", query, "--json"])
+                gateway = _gateway_from_find_result(
+                    json.loads(proc.stdout or "{}"))
+            except Exception:
+                gateway = None
+            if gateway:
+                break
+    _discovery_cache["gateway"] = gateway
+    return gateway
+
+
+def _evidence_index(report: dict[str, Any]) -> list[dict[str, str]]:
+    """Numbered citations [E1]... the narrative is required to use."""
+    return [{"id": f"E{i + 1}", "source": e.get("source", ""),
+             "snippet": e.get("snippet", "")}
+            for i, e in enumerate(report.get("evidence") or [])]
+
+
+def narrative_prompt(report: dict[str, Any]) -> str:
+    citations = _evidence_index(report)
+    payload = {
+        "brand": report.get("brand"),
+        "website": report.get("website"),
+        "status": report.get("status"),
+        "plain_verdict": report.get("plain_verdict"),
+        "site_classification": report.get("site_classification"),
+        "pages_checked": report.get("pages_checked"),
+        "evidence_citations": citations,
+        "evidence_signals": report.get("evidence_signals"),
+        "competitors": report.get("competitors"),
+        "workflow_inference": report.get("workflow_inference"),
+        "likely_cost_leaks": report.get("likely_cost_leaks"),
+        "assumptions": report.get("assumptions"),
+        "estimates": report.get("estimates"),
+        "research": {k: (report.get("research") or {}).get(k)
+                     for k in ("mode", "summary", "sources", "note")},
+        "evidence_gaps": report.get("evidence_gaps"),
+        "qualification_questions": report.get("qualification_questions"),
+        "cost_model": report.get("cost_model"),
+    }
+    rules = [
+        "You are an operations specialist writing a Level 0 teardown.",
+        "Under 200 words, plain English.",
+        "Cite sourced evidence with its citation id, like [E1], for every "
+        "claim about what the business does. A claim with no citation id "
+        "must be labelled inference or assumption.",
+        "Never invent numbers or competitors. Use only figures present "
+        "in cost_model and estimates, call them independently estimated "
+        "low/base/high ranges with a 50% haircut, not company data, and "
+        "say if research was unverified.",
+        "Separate evidence from inference and assumptions explicitly.",
+    ]
+    if not report.get("cost_model"):
+        rules.append(
+            "cost_model is null: NO cost model was built. Say so plainly, "
+            "explain why from the classification and evidence gaps, state "
+            "what evidence would change that, and do not quote any "
+            "cost, saving, price, or per-unit figure of any kind.")
+    else:
+        rules.append(
+            "Explain where money leaks, what to fix first, and what must "
+            "be verified before quoting the conservative saving.")
+    return "\n".join(rules) + "\n\nReport JSON:\n" + json.dumps(payload)
+
+
+_MONEY_CLAIM = re.compile(
+    r"(₦|\$|£|€|\bNGN\b|\bUSD\b)\s?[\d,]+|"
+    r"[\d,]+(\.\d+)?\s*(per\s+(order|unit|booking|applicant|enquiry|ticket)"
+    r"|/ ?(order|unit|month|day))|"
+    r"\bsav(e|es|ing|ings)\b[^.]{0,40}[\d,]", re.I)
+
+
+def narrative_is_honest(text: str, report: dict[str, Any]) -> bool:
+    """Reject model text that invents costs or skips evidence citations."""
+    if not text or len(text.strip()) < 40:
+        return False
+    if not report.get("cost_model") and _MONEY_CLAIM.search(text):
+        return False
+    if report.get("evidence") and not re.search(r"\[E\d+\]", text):
+        return False
+    return True
+
+
+def deterministic_narrative(report: dict[str, Any]) -> str:
+    """Evidence-cited summary with no model. Always available, never invents."""
+    citations = _evidence_index(report)
+    cited = " ".join(
+        f"[{c['id']}] {c['snippet']} (source: {c['source']})"
+        for c in citations[:3])
+    if not report.get("cost_model"):
+        gaps = "; ".join(report.get("evidence_gaps") or []) or \
+            "evidence is insufficient"
+        return (
+            f"No cost model. {report.get('refusal_reason', '')} "
+            + (f"Evidence seen: {cited} " if cited else
+               "No sourced evidence snippets were found. ")
+            + f"Gaps: {gaps}. The agent estimates cost drivers itself, "
+              "but only for an evidenced operational business; inventing "
+              "one here would invent the saving.")
+    m = report["cost_model"]
+    inp = report.get("inputs") or {}
+    cur = inp.get("currency", "NGN")
+    unit = inp.get("unit", "unit")
+    return (
+        (f"Evidence: {cited} " if cited else
+         "Classification rests on supplied notes; no public pages checked. ")
+        + f"Inference: the likely leaks are "
+          f"{'; '.join((report.get('likely_cost_leaks') or [])[:2])}. "
+        + f"Model (independently estimated ranges, not company data): current "
+          f"{money(m['current_total_per_unit'], cur)} per {unit}, target "
+          f"{money(m['optimized_total_per_unit'], cur)}, conservative saving "
+          f"after haircut {money(m['conservative_saving_per_unit'], cur)} "
+          f"per {unit}. Low/high scenarios and estimate rationale are "
+          "in the report. Verify volume, channel split and failure cost "
+          "with the team before quoting it.")
+
+
+def _post_json(url: str, payload: dict[str, Any],
+               headers: dict[str, str]) -> dict[str, Any] | None:
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def deepseek_connector_narrative(report: dict[str, Any],
+                                 gateway: str | None = None) -> str | None:
+    """DeepSeek via Sprites connector gateway. No key, no Authorization."""
+    gateway = gateway if gateway is not None else discover_connector_gateway()
+    if not gateway:
+        return None
+    model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() \
+        or "deepseek-chat"
+    data = _post_json(
+        gateway.rstrip("/") + "/chat/completions",
+        {"model": model, "temperature": 0.2,
+         "messages": [{"role": "user",
+                       "content": narrative_prompt(report)}]},
+        headers={})  # gateway attaches the stored credential
+    try:
+        return data["choices"][0]["message"]["content"].strip() or None
+    except (TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+DEFAULT_SPRITES_GEMINI_GATEWAY = (
+    "http://sprite.internal/v1/gateway/gemini/Am57Fr8X0f48ZWLPYBy6Dg")
+
+
+def sprites_gemini_narrative(report: dict[str, Any]) -> str | None:
+    """Gemini via Sprites connector; credential stays outside Sprite."""
+    gateway = os.environ.get(
+        "SPRITES_GEMINI_GATEWAY", DEFAULT_SPRITES_GEMINI_GATEWAY
+    ).strip().rstrip("/")
+    if not gateway or not _valid_gateway_url(gateway, operator_supplied=True):
+        return None
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() \
+        or "gemini-3.5-flash-lite"
+    data = _post_json(
+        f"{gateway}/v1beta/models/{model}:generateContent",
+        {"contents": [{"parts": [{"text": narrative_prompt(report)}]}]},
+        headers={})  # gateway attaches connector credential
+    try:
+        parts = data["candidates"][0]["content"]["parts"]
+        return "".join(str(x.get("text", "")) for x in parts).strip() or None
+    except (TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+def gemini_narrative(report: dict[str, Any]) -> str | None:
+    """Gemini fallback. Key only from GEMINI_API_KEY env, never in code."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    data = _post_json(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent",
+        {"contents": [{"parts": [{"text": narrative_prompt(report)}]}]},
+        headers={"x-goog-api-key": api_key})
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip() \
+            or None
+    except (TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Independent Gemini research (name-first)
+#
+# The user should not have to know volume/minutes/wage. Gemini researches
+# the business by name through the Sprites connector, or directly via
+# GEMINI_API_KEY on the public Machine where no connector exists: first
+# with the google_search grounding tool, and if that returns no grounded
+# sources, the same answer is labelled knowledge_unverified. Research identifies
+# the business, finds its website, summarises public evidence and proposes
+# driver estimate ranges. Code validates/clamps every range and does all
+# maths; research numbers are estimates, never company data.
+# ---------------------------------------------------------------------------
+
+def _gemini_gateway() -> str:
+    return os.environ.get(
+        "SPRITES_GEMINI_GATEWAY", DEFAULT_SPRITES_GEMINI_GATEWAY
+    ).strip().rstrip("/")
+
+
+def _gemini_generate(prompt: str, *, grounded: bool,
+                     direct: bool = False) -> dict[str, Any] | None:
+    """One Gemini generateContent call, via connector or direct API.
+
+    Connector route (inside a Sprite): gateway attaches the stored
+    credential, no header is sent. Direct route (public Machine, where
+    sprite.internal does not resolve): GEMINI_API_KEY from the
+    environment only, sent as x-goog-api-key, never logged or returned.
+    """
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() \
+        or "gemini-3.5-flash-lite"
+    payload: dict[str, Any] = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2}}
+    if grounded:
+        payload["tools"] = [{"google_search": {}}]
+    if direct:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            return None
+        return _post_json(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent",
+            payload, headers={"x-goog-api-key": api_key})
+    gateway = _gemini_gateway()
+    if not gateway or not _valid_gateway_url(gateway, operator_supplied=True):
+        return None
+    return _post_json(
+        f"{gateway}/v1beta/models/{model}:generateContent",
+        payload, headers={})  # gateway attaches connector credential
+
+
+def _gemini_text_and_sources(data: dict[str, Any] | None,
+                             ) -> tuple[str, list[dict[str, str]]]:
+    try:
+        candidate = data["candidates"][0]
+        text = "".join(str(part.get("text", ""))
+                       for part in candidate["content"]["parts"]).strip()
+    except (TypeError, KeyError, IndexError, AttributeError):
+        return "", []
+    sources: list[dict[str, str]] = []
+    metadata = candidate.get("groundingMetadata") or {}
+    for chunk in metadata.get("groundingChunks") or []:
+        web = (chunk or {}).get("web") or {}
+        if web.get("uri"):
+            sources.append({"url": str(web["uri"]),
+                            "title": str(web.get("title") or web["uri"])})
+    return text, sources
+
+
+def research_prompt(brand: str, website: str = "", notes: str = "") -> str:
+    return (
+        "Research this business for an outside-in operations cost "
+        "teardown. Return ONLY a JSON object, no markdown fences, with "
+        "keys: identified (bool: you can identify a real business by "
+        "this name), operational (bool: repeatable units like orders, "
+        "bookings or applications), workflow_type (one of logistics, "
+        "recruitment, salon, ecommerce, food, generic operations, "
+        "personal portfolio, content / blog), website (official URL or "
+        "empty string), summary (2-3 sentences: what it does, where, "
+        "channels, scale), evidence (list of {snippet, source} public "
+        "facts), competitors (list of {name, source}, only if evidenced), "
+        "scale_signals (list of strings with numbers: locations, staff, "
+        "riders, reviews, orders per day if stated), estimates (object "
+        "with volume_per_day, manual_minutes_per_unit, "
+        "target_minutes_per_unit, wage_per_hour, failure_rate (0 to 1), "
+        "cost_per_failure; each {range:[low,base,high], rationale}). "
+        "Wage and cost_per_failure in NGN unless evidence says otherwise. "
+        "Estimates must be honest wide ranges for a Nigerian operator of "
+        "this type and scale, with rationale citing the scale evidence. "
+        "If this is a personal portfolio, blog, or you cannot identify "
+        "an operational business, set identified/operational honestly "
+        "and leave estimates empty. Never invent a website URL.\n"
+        f"Business name: {brand}\nWebsite supplied: {website or '(none)'}\n"
+        f"Notes: {notes or '(none)'}")
+
+
+def _parse_research(text: str, sources: list[dict[str, str]],
+                    grounded: bool,
+                    provider: str = "sprites-gemini-connector",
+                    ) -> dict[str, Any] | None:
+    cleaned = re.sub(r"^```(?:json)?|```$", "", text.strip(),
+                     flags=re.M).strip()
+    match = re.search(r"\{.*\}", cleaned, flags=re.S)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    mode = "grounded" if grounded and sources else "knowledge_unverified"
+    return {
+        "mode": mode,
+        "provider": provider,
+        "identified": bool(data.get("identified")),
+        "operational": bool(data.get("operational")),
+        "workflow_type": str(data.get("workflow_type") or ""),
+        "website": str(data.get("website") or "").strip(),
+        "summary": str(data.get("summary") or "")[:1200],
+        "evidence": data.get("evidence") or [],
+        "competitors": data.get("competitors") or [],
+        "scale_signals": data.get("scale_signals") or [],
+        "estimates": data.get("estimates") or {},
+        "sources": sources,
+        "note": ("Grounded in web sources returned by Gemini Google "
+                 "Search grounding." if mode == "grounded" else
+                 "Gemini model knowledge, UNVERIFIED by web sources."),
+    }
+
+
+def gemini_research(brand: str, website: str = "",
+                    notes: str = "") -> dict[str, Any] | None:
+    """Research by name: grounded first, knowledge fallback labelled.
+
+    Transports in order: Sprites connector gateway (inside a Sprite),
+    then direct Gemini API when GEMINI_API_KEY is configured (public
+    Machine). Grounded search is tried on every available transport
+    before any knowledge-only call, so a gateway that is unreachable or
+    out of grounding quota does not silently downgrade the research
+    when the direct API could still ground it. Parsing and the
+    grounded / knowledge_unverified labels are identical either way.
+    """
+    if os.environ.get("COST_OPS_RESEARCH", "").strip().lower() in (
+            "off", "0", "false", "no"):
+        return None
+    choice = os.environ.get(
+        "COST_OPS_MODEL_PROVIDER", "auto").strip().lower() or "auto"
+    if choice == "none":
+        return None
+    transports: list[tuple[str, bool]] = []
+    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector"):
+        transports.append(("sprites-gemini-connector", False))
+    if choice in ("auto", "gemini") and \
+            os.environ.get("GEMINI_API_KEY", "").strip():
+        transports.append(("gemini-direct", True))
+    if not transports:
+        # e.g. DeepSeek-only preference: no Gemini research route.
+        transports.append(("sprites-gemini-connector", False))
+    prompt = research_prompt(brand, website, notes)
+    ungrounded_candidate: dict[str, Any] | None = None
+    for grounded in (True, False):
+        for provider, direct in transports:
+            text, sources = _gemini_text_and_sources(
+                _gemini_generate(prompt, grounded=grounded, direct=direct))
+            if not text:
+                continue
+            parsed = _parse_research(
+                text, sources if grounded else [],
+                grounded=grounded, provider=provider)
+            if not parsed:
+                continue
+            if parsed["mode"] == "grounded" or not grounded:
+                return parsed
+            # Grounded call answered without web sources: keep it as a
+            # labelled-unverified candidate, but still give the next
+            # transport its chance to actually ground the research.
+            ungrounded_candidate = ungrounded_candidate or parsed
+        if ungrounded_candidate:
+            return ungrounded_candidate
+    return None
+
+
+def model_narrative(report: dict[str, Any]) -> dict[str, Any]:
+    """Best available honest narrative, with provider and citations named.
+
+    Model output that invents costs (null model) or ignores the evidence
+    citations is rejected, not shown; the deterministic summary stands in.
+    """
+    choice = os.environ.get(
+        "COST_OPS_MODEL_PROVIDER", "auto").strip().lower() or "auto"
+    routes: list[tuple[str, Any]] = []
+    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector"):
+        routes.append(("sprites-gemini-connector", sprites_gemini_narrative))
+    if choice in ("auto", "deepseek", "custom", "custom_api"):
+        routes.append(("deepseek-connector", deepseek_connector_narrative))
+    if choice in ("auto", "gemini"):
+        routes.append(("gemini", gemini_narrative))
+    rejected = []
+    for provider, fn in routes:
+        try:
+            text = fn(report)
+        except Exception:
+            text = None
+        if text and narrative_is_honest(text, report):
+            return {"provider": provider, "text": text,
+                    "citations": _evidence_index(report),
+                    "rejected_providers": rejected}
+        if text:
+            rejected.append(provider)
+    return {"provider": "deterministic (no model connector/key available"
+                        + ("; model output rejected as dishonest"
+                           if rejected else "") + ")",
+            "text": deterministic_narrative(report),
+            "citations": _evidence_index(report),
+            "rejected_providers": rejected}
+
+
+def provider_status() -> dict[str, Any]:
+    """What narrative route would be used. Never exposes any credential."""
+    gateway = discover_connector_gateway()
+    return {
+        "provider_preference": os.environ.get(
+            "COST_OPS_MODEL_PROVIDER", "auto"),
+        "sprites_gemini_gateway": os.environ.get(
+            "SPRITES_GEMINI_GATEWAY", DEFAULT_SPRITES_GEMINI_GATEWAY),
+        "gemini_model": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        "deepseek_connector_gateway": gateway,
+        "deepseek_model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+        "gemini_key_configured": bool(
+            os.environ.get("GEMINI_API_KEY", "").strip()),
+        "research": "Gemini google_search grounding via Sprites "
+                    "connector, then direct Gemini API if "
+                    "GEMINI_API_KEY is configured; knowledge fallback "
+                    "labelled unverified; COST_OPS_RESEARCH=off disables",
+        "fallback": "deterministic evidence-cited narrative",
+        "note": "Connector credentials stay in the Sprites connector, "
+                "outside this code; gateway calls send no Authorization.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Web demo (stdlib only) + connector-ready API
+# ---------------------------------------------------------------------------
+
+_FONT_LINKS = (
+    "<link rel='preconnect' href='https://fonts.googleapis.com'>"
+    "<link rel='preconnect' href='https://fonts.gstatic.com' crossorigin>"
+    "<link href='https://fonts.googleapis.com/css2?"
+    "family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800"
+    "&family=Instrument+Sans:wght@400;500;600;700"
+    "&family=Space+Mono:wght@400;700&display=swap' rel='stylesheet'>")
+
+_PAGE_CSS = """
+:root{color-scheme:light;--ink:#17130a;--ink2:#241d10;--paper:#faf7f1;
+--cream:#f3ecdd;--gold:#a87f14;--bright:#c9a227;--card:#fffdf8;
+--muted:#6b6252;--line:#e7ddc8;--bad:#9c2b2b;--good:#1d6b45;
+--shadow:0 24px 60px rgba(23,19,10,.13);--radius:22px}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{font-family:'Instrument Sans',system-ui,-apple-system,sans-serif;
+background:var(--paper);color:var(--ink);margin:0;line-height:1.55;
+overflow-x:hidden}
+body::before{content:'';position:fixed;inset:-30vmax auto auto -20vmax;
+width:70vmax;height:70vmax;border-radius:50%;pointer-events:none;z-index:0;
+background:radial-gradient(circle,rgba(201,162,39,.20),transparent 62%);
+animation:drift 16s ease-in-out infinite alternate}
+body::after{content:'';position:fixed;inset:auto -25vmax -35vmax auto;
+width:65vmax;height:65vmax;border-radius:50%;pointer-events:none;z-index:0;
+background:radial-gradient(circle,rgba(168,127,20,.14),transparent 62%);
+animation:drift 20s ease-in-out infinite alternate-reverse}
+@keyframes drift{from{transform:translate(0,0) scale(1)}
+to{transform:translate(6vmax,4vmax) scale(1.12)}}
+@keyframes rise{from{opacity:0;transform:translateY(22px)}
+to{opacity:1;transform:none}}
+@keyframes pulse-dot{0%,100%{transform:scale(1);opacity:1}
+50%{transform:scale(1.55);opacity:.55}}
+@keyframes barload{from{width:4%}to{width:92%}}
+main{position:relative;z-index:1;max-width:920px;margin:0 auto;
+padding:1.4rem 1.1rem 4rem}
+.topbar{display:flex;justify-content:space-between;align-items:center;
+gap:1rem;padding:.4rem 0 2.2rem;animation:rise .7s both}
+.logo{font-family:'Bricolage Grotesque',sans-serif;font-weight:800;
+font-size:1.15rem;letter-spacing:-.02em}
+.logo em{color:var(--gold);font-style:normal}
+.pill{display:inline-flex;align-items:center;gap:.5rem;border:1px solid var(--line);
+background:rgba(255,253,248,.82);backdrop-filter:blur(8px);
+border-radius:999px;padding:.42rem .85rem;font-family:'Space Mono',monospace;
+font-size:.72rem;letter-spacing:.08em;text-transform:uppercase}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--good);
+animation:pulse-dot 1.8s infinite}
+.eyebrow{font-family:'Space Mono',monospace;letter-spacing:.16em;
+text-transform:uppercase;font-size:.72rem;color:var(--gold);font-weight:700;
+margin:0 0 .8rem}
+h1,h2,h3{font-family:'Bricolage Grotesque',sans-serif;letter-spacing:-.025em}
+h1{font-size:clamp(2.7rem,8.5vw,5.2rem);line-height:.98;margin:0 0 1rem;
+font-weight:800}
+h1 .accent{color:var(--gold);font-style:italic}
+h2{font-size:clamp(1.45rem,4vw,2rem);line-height:1.1;margin:.2rem 0 .7rem}
+h3{font-size:1.08rem;margin:1.1rem 0 .45rem}
+.lede{color:var(--muted);font-size:clamp(1.02rem,2.6vw,1.22rem);
+max-width:62ch;margin:0}
+.hero{animation:rise .8s .05s both}
+.hero .lede strong{color:var(--ink)}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:.8rem;
+margin:2rem 0 1.2rem}
+.step{background:rgba(255,253,248,.78);border:1px solid var(--line);
+border-radius:18px;padding:1rem;animation:rise .8s both;
+transition:transform .35s cubic-bezier(.2,.8,.2,1),box-shadow .35s}
+.step:nth-child(2){animation-delay:.12s}.step:nth-child(3){animation-delay:.24s}
+.step:hover{transform:translateY(-5px);box-shadow:var(--shadow)}
+.step .num{font-family:'Space Mono',monospace;color:var(--gold);
+font-size:.78rem;font-weight:700}
+.step b{display:block;font-family:'Bricolage Grotesque',sans-serif;
+font-size:1.05rem;margin:.35rem 0 .25rem}
+.step p{margin:0;color:var(--muted);font-size:.92rem}
+.card{background:var(--card);border:1px solid var(--line);
+border-radius:var(--radius);padding:1.35rem 1.4rem;margin:1rem 0;
+box-shadow:0 10px 34px rgba(23,19,10,.06);animation:rise .8s .15s both}
+.samples{display:flex;gap:.55rem;flex-wrap:wrap;margin:1.1rem 0 .4rem}
+button{font:inherit;cursor:pointer;border-radius:999px;
+border:1px solid var(--gold);background:transparent;color:var(--ink);
+padding:.58rem 1rem;font-weight:600;font-size:.92rem;
+transition:transform .25s,background .25s,color .25s,box-shadow .25s}
+button:hover{background:var(--ink);color:var(--paper);
+transform:translateY(-2px);box-shadow:0 12px 26px rgba(23,19,10,.18)}
+button.primary{position:relative;overflow:hidden;background:var(--ink);
+color:var(--paper);border-color:var(--ink);width:100%;padding:1.05rem;
+margin-top:1.2rem;font-family:'Bricolage Grotesque',sans-serif;
+font-size:1.12rem;font-weight:700}
+button.primary::after{content:'';position:absolute;inset:0;
+background:linear-gradient(105deg,transparent 35%,rgba(201,162,39,.45) 50%,
+transparent 65%);transform:translateX(-120%);transition:transform .7s}
+button.primary:hover::after{transform:translateX(120%)}
+button.primary:disabled{opacity:.75;cursor:wait;transform:none}
+label{display:block;margin:1rem 0 .35rem;font-weight:600;font-size:.94rem}
+label .opt{color:var(--muted);font-weight:400}
+input,textarea{width:100%;padding:.85rem 1rem;border:1.5px solid var(--line);
+border-radius:14px;background:var(--paper);color:var(--ink);font:inherit;
+transition:border-color .25s,box-shadow .25s}
+input:focus,textarea:focus{outline:none;border-color:var(--bright);
+box-shadow:0 0 0 4px rgba(201,162,39,.18)}
+#brand{font-family:'Bricolage Grotesque',sans-serif;font-size:clamp(1.3rem,4vw,1.7rem);
+font-weight:700;padding:1.05rem 1.15rem}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 1rem}
+.hint{color:var(--muted);font-size:.88rem}
+.mono{font-family:'Space Mono',monospace;font-size:.8rem}
+details.overrides{margin-top:1.2rem;border:1px dashed var(--line);
+border-radius:16px;padding:.9rem 1.1rem;background:rgba(243,236,221,.45)}
+details.overrides summary{cursor:pointer;font-weight:700;
+font-family:'Bricolage Grotesque',sans-serif}
+.check{display:flex;gap:.55rem;align-items:flex-start;margin-top:1.1rem;
+font-weight:600}.check input{width:auto;margin-top:.25rem}
+.progress{display:none;height:6px;border-radius:99px;background:var(--cream);
+overflow:hidden;margin-top:1rem}
+.progress i{display:block;height:100%;border-radius:99px;
+background:linear-gradient(90deg,var(--gold),var(--bright));
+animation:barload 14s ease-out forwards}
+form.busy .progress{display:block}
+.verdict{border-left:6px solid var(--gold)}
+.verdict.refused{border-left-color:var(--bad)}
+.verdict.modelled{border-left-color:var(--good)}
+.badge{display:inline-block;font-family:'Space Mono',monospace;font-size:.72rem;
+letter-spacing:.1em;text-transform:uppercase;border:1px solid var(--line);
+border-radius:999px;padding:.32rem .7rem;background:var(--cream)}
+.badge.good{color:var(--good)}.badge.bad{color:var(--bad)}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));
+gap:.8rem;margin-top:1rem}
+.metric{border:1px solid var(--line);border-radius:18px;padding:1rem;
+background:linear-gradient(160deg,#fffdf8,var(--cream));
+transition:transform .3s,box-shadow .3s}
+.metric:hover{transform:translateY(-4px);box-shadow:var(--shadow)}
+.metric b{display:block;font-family:'Bricolage Grotesque',sans-serif;
+font-size:clamp(1.35rem,4vw,1.8rem);letter-spacing:-.02em}
+.metric span{color:var(--muted);font-size:.84rem}
+.scenario{display:grid;grid-template-columns:86px 1fr auto;gap:.8rem;
+align-items:center;margin:.65rem 0}
+.scenario .bar{height:12px;background:var(--cream);border-radius:99px;
+overflow:hidden}
+.scenario .fill{height:100%;border-radius:99px;min-width:3%;
+background:linear-gradient(90deg,var(--gold),var(--bright));
+animation:rise .9s both}
+.scenario .lab{font-family:'Space Mono',monospace;font-size:.78rem;
+text-transform:uppercase;letter-spacing:.08em}
+.scenario .val{font-weight:700;font-family:'Bricolage Grotesque',sans-serif}
+table{width:100%;border-collapse:collapse;font-size:.93rem}
+th,td{text-align:left;padding:.65rem .5rem;border-bottom:1px solid var(--line);
+vertical-align:top}
+th{font-family:'Space Mono',monospace;font-size:.72rem;letter-spacing:.08em;
+text-transform:uppercase;color:var(--muted)}
+.rangebar{height:7px;background:var(--cream);border-radius:99px;
+position:relative;margin-top:.4rem;min-width:110px}
+.rangebar i{position:absolute;top:-3px;width:13px;height:13px;border-radius:50%;
+background:var(--ink);border:3px solid var(--bright);transform:translateX(-50%)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+pre{white-space:pre-wrap;background:var(--paper);border:1px solid var(--line);
+padding:1rem;border-radius:14px;overflow:auto;font-size:.86rem}
+details{margin-top:1rem}summary{cursor:pointer;font-weight:600}
+a{color:var(--gold);font-weight:600}
+li{margin:.35rem 0}.src{color:var(--muted);font-size:.85rem}
+.footer{color:var(--muted);font-size:.88rem;text-align:center;
+margin-top:2.4rem}
+@media(max-width:640px){.steps,.cols,.grid{grid-template-columns:1fr}
+main{padding-top:.8rem}.card{padding:1.1rem}
+.scenario{grid-template-columns:64px 1fr}.scenario .val{grid-column:2}
+table{font-size:.86rem}th:nth-child(3),td:nth-child(3){display:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;
+transition:none!important}html{scroll-behavior:auto}}
+"""
+
+FORM_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cost Ops Level 0 Agent</title>__FONTS__<style>__CSS__</style></head>
+<body><main>
+<header class="topbar"><div class="logo">Cost Ops <em>Level 0</em></div>
+<span class="pill"><span class="dot"></span>Fly.io Sprite &middot; Hack-mas</span>
+</header>
+<section class="hero">
+<p class="eyebrow">Outside-in operations teardown</p>
+<h1>Name a business.<br>Watch the <span class="accent">money leak</span> appear.</h1>
+<p class="lede">You do not need to know their volume, minutes or wages.
+<strong>Just give me the business name.</strong> The agent researches it
+independently with Gemini grounded search, reads its public website,
+infers the workflow, estimates every cost driver as an honest
+low/base/high range, then runs deterministic maths with a 50% haircut.
+A personal portfolio gets an honest refusal, never invented savings.</p>
+</section>
+<section class="steps" aria-label="How it works">
+<div class="step"><span class="num">01 / RESEARCH</span>
+<b>Gemini searches first</b><p>Grounded web research finds the business,
+its website, scale signals and competitors. Unverified knowledge is
+labelled as such.</p></div>
+<div class="step"><span class="num">02 / ESTIMATE</span>
+<b>Ranges, not fake precision</b><p>Volume, minutes, wage and failure
+drivers are estimated with rationale. You may override any figure you
+actually know.</p></div>
+<div class="step"><span class="num">03 / CALCULATE</span>
+<b>Code does the maths</b><p>Low, base and high scenarios, 50% haircut,
+qualification questions and a 14-day pilot. Human approves every step.</p></div>
+</section>
+<div class="samples" aria-label="Demo samples">
+<button type="button" id="sample-name">Sample 1: research by name only</button>
+<button type="button" id="sample-portfolio">Sample 2: portfolio refusal</button>
+<button type="button" id="sample-logistics">Sample 3: fictional logistics</button>
+<button type="button" id="sample-clear">Clear</button>
+</div>
+<p class="hint">Sample 1 is the real test: one name, nothing else.
+Sample 2 proves the honesty gate on a real portfolio. Sample 3 is
+clearly fictional and works even if research is unavailable.</p>
+<form method="post" action="/teardown" class="card" id="teardown-form">
+<label for="brand">Business name</label>
+<input id="brand" name="brand" required placeholder="e.g. Heyfood" autocomplete="off">
+<label for="website">Website <span class="opt">(optional, I can find it)</span></label>
+<input id="website" name="website" placeholder="https://example.com" autocomplete="off">
+<label for="notes">Anything you observed <span class="opt">(optional)</span></label>
+<textarea id="notes" name="notes" rows="3" placeholder="Channels, delays, reviews, manual tracking..."></textarea>
+<details class="overrides">
+<summary>Know the real numbers? Override my estimates (optional)</summary>
+<p class="hint">Leave blank and the agent estimates each driver as a
+range. Anything you enter here replaces that estimate in every scenario.</p>
+<div class="grid">
+<div><label for="unit">Unit</label>
+<input id="unit" name="unit" placeholder="order / booking / applicant"></div>
+<div><label for="volume_per_day">Volume per day</label>
+<input id="volume_per_day" name="volume_per_day" type="number" step="any" placeholder="estimated if blank"></div>
+<div><label for="manual_minutes_per_unit">Manual minutes per unit today</label>
+<input id="manual_minutes_per_unit" name="manual_minutes_per_unit" type="number" step="any" placeholder="estimated if blank"></div>
+<div><label for="target_minutes_per_unit">Target minutes per unit</label>
+<input id="target_minutes_per_unit" name="target_minutes_per_unit" type="number" step="any" placeholder="estimated if blank"></div>
+<div><label for="wage_per_hour">Wage per hour, fully loaded</label>
+<input id="wage_per_hour" name="wage_per_hour" type="number" step="any" placeholder="estimated if blank"></div>
+<div><label for="failure_rate">Failure rate, 0 to 1</label>
+<input id="failure_rate" name="failure_rate" type="number" step="any" placeholder="e.g. 0.08"></div>
+<div><label for="cost_per_failure">Cost per failure</label>
+<input id="cost_per_failure" name="cost_per_failure" type="number" step="any" placeholder="estimated if blank"></div>
+</div>
+</details>
+<label class="check"><input type="checkbox" name="narrative" value="on" checked>
+<span>Add evidence-cited narrative (Gemini Sprites connector first,
+deterministic summary if unavailable)</span></label>
+<button class="primary" type="submit" id="submit-btn">Research and build teardown</button>
+<div class="progress" aria-hidden="true"><i></i></div>
+<p class="hint" id="busy-note" hidden>Researching the business, reading
+public pages, estimating ranges, running the maths. This can take a
+little while.</p>
+<p class="hint">Nothing is sent anywhere. Model credentials stay in the
+Sprites connector, outside this page and outside the code. Estimates are
+labelled with ranges and rationale, never presented as company data.</p>
+</form>
+<p class="footer">Built by Tony for @flydotio Hack-mas. Gemini researches
+and narrates through a Sprites connector. Code calculates. Human approves.</p>
+<script>
+const F=id=>document.getElementById(id);
+const set=(id,v)=>{F(id).value=v};
+const clearAll=()=>{document.querySelectorAll('#teardown-form input:not([type=checkbox]),#teardown-form textarea').forEach(e=>e.value='')};
+F('sample-clear').onclick=clearAll;
+F('sample-name').onclick=()=>{clearAll();set('brand','Heyfood');F('brand').focus();};
+F('sample-portfolio').onclick=()=>{clearAll();
+ set('brand','Muiz Anthony Portfolio');
+ set('website','https://muizanthonyportfolio.vercel.app');
+ set('notes','Personal portfolio website. Enquiries by email and WhatsApp.');
+ F('brand').focus();};
+F('sample-logistics').onclick=()=>{clearAll();
+ set('brand','Fictional Logistics Co (demo sample)');
+ set('notes','FICTIONAL DEMO DATA. Logistics delivery dispatch rider courier. Delivery requests come by WhatsApp and phone. Public reviews mention delay and no rider. Status tracked in a spreadsheet. Manual confirmation for every order. Book now, opening hours.');
+ F('brand').focus();};
+F('teardown-form').addEventListener('submit',()=>{
+ const b=F('submit-btn');b.disabled=true;
+ b.textContent='Researching...';F('busy-note').hidden=false;
+ F('teardown-form').classList.add('busy');});
+</script>
+</main></body></html>""".replace("__CSS__", _PAGE_CSS).replace("__FONTS__", _FONT_LINKS)
+
+
+def render_result_html(report: dict[str, Any]) -> str:
+    esc = html.escape
+    modelled = bool(report.get("cost_model"))
+    cls = report.get("site_classification") or {}
+    research = report.get("research") or {}
+    parts = [
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        f"<title>Teardown: {esc(str(report.get('brand', '')))}</title>"
+        + _FONT_LINKS + f"<style>{_PAGE_CSS}</style></head><body><main>",
+        "<header class='topbar'><div class='logo'>Cost Ops <em>Level 0</em></div>"
+        "<span class='pill'><span class='dot'></span>Teardown complete</span></header>",
+        "<section class='hero'><p class='eyebrow'>Level 0 teardown</p>",
+        f"<h1>{esc(str(report.get('brand', '')))}</h1>",
+    ]
+    if report.get("website"):
+        parts.append(f"<p class='lede'>{esc(str(report['website']))}</p>")
+    parts.append("</section>")
+    badge = ("<span class='badge good'>Modelled estimate</span>" if modelled
+             else "<span class='badge bad'>Honest refusal</span>")
+    parts.append(
+        f"<section class='card verdict {'modelled' if modelled else 'refused'}'>"
+        f"{badge}<h2>{'Where the money leaks' if modelled else 'No cost model. Honest refusal.'}</h2>"
+        f"<p>{esc(str(report.get('plain_verdict', '')))}</p>"
+        f"<p class='hint'>Classification: {esc(str(cls.get('site_type', report.get('workflow_type', 'unknown'))))}"
+        f" &middot; Workflow: {esc(str(report.get('workflow_type', '')))}"
+        f" &middot; Research: {esc(str(research.get('mode', 'none')))}</p></section>")
+    if modelled:
+        m, inp = report["cost_model"], report.get("inputs") or {}
+        cur, unit = inp.get("currency", "NGN"), inp.get("unit", "unit")
+        scen = m.get("scenarios") or {}
+        parts.append("<section class='card'><p class='eyebrow'>Base scenario</p>"
+                     "<h2>Cost model</h2><div class='metrics'>")
+        for label, value in (
+                (f"Current cost per {unit}", m["current_total_per_unit"]),
+                (f"Target cost per {unit}", m["optimized_total_per_unit"]),
+                (f"Conservative saving per {unit}",
+                 m["conservative_saving_per_unit"]),
+                ("Conservative saving / month",
+                 m["conservative_monthly_saving"])):
+            parts.append(f"<div class='metric'><b>{esc(money(value, cur))}</b>"
+                         f"<span>{esc(label)}</span></div>")
+        parts.append("</div><p class='hint'>Independently estimated drivers, "
+                     "50% haircut applied. Not company data.</p>")
+        if scen:
+            top = max(scen[s]["conservative_monthly_saving"]
+                      for s in ("low", "base", "high")) or 1
+            parts.append("<h3>Conservative monthly saving by scenario (stress range: all drivers move together)</h3>")
+            for label in ("low", "base", "high"):
+                value = scen[label]["conservative_monthly_saving"]
+                width = max(3, round(100 * value / top))
+                parts.append(
+                    f"<div class='scenario'><span class='lab'>{label}</span>"
+                    f"<span class='bar'><span class='fill' "
+                    f"style='display:block;width:{width}%'></span></span>"
+                    f"<span class='val'>{esc(money(value, cur))}</span></div>")
+        parts.append("</section>")
+        estimates = report.get("estimates") or {}
+        if estimates.get("drivers"):
+            parts.append("<section class='card'><p class='eyebrow'>No user inputs needed</p>"
+                         "<h2>Estimated drivers</h2>"
+                         f"<p class='hint'>{esc(str(estimates.get('method', '')))}</p>"
+                         "<table><tr><th>Driver</th><th>Low / base / high</th>"
+                         "<th>Basis and rationale</th></tr>")
+            for name, d in estimates["drivers"].items():
+                span = (d["high"] - d["low"]) or 1
+                pos = round(100 * (d["base"] - d["low"]) / span)
+                parts.append(
+                    f"<tr><td><b>{esc(name)}</b>"
+                    + ("<br><span class='badge'>override</span>"
+                       if d.get("overridden") else "")
+                    + f"</td><td>{d['low']:g} / <b>{d['base']:g}</b> / {d['high']:g}"
+                    f"<span class='rangebar' style='display:block'>"
+                    f"<i style='left:{pos}%'></i></span></td>"
+                    f"<td>{esc(str(d['basis']))}. {esc(str(d['rationale']))}</td></tr>")
+            parts.append("</table></section>")
+    if research.get("summary") or research.get("sources"):
+        parts.append("<section class='card'><p class='eyebrow'>Independent research</p>"
+                     f"<h2>What Gemini found</h2>"
+                     f"<p><span class='badge'>{esc(str(research.get('mode', '')))}</span> "
+                     f"{esc(str(research.get('note', '')))}</p>")
+        if research.get("summary"):
+            parts.append(f"<p>{esc(str(research['summary']))}</p>")
+        if research.get("sources"):
+            parts.append("<ul>" + "".join(
+                f"<li><a href='{esc(str(s.get('url', '')))}'>"
+                f"{esc(str(s.get('title') or s.get('url', '')))}</a></li>"
+                for s in research["sources"]) + "</ul>")
+        parts.append("</section>")
+    narrative = report.get("narrative")
+    if narrative:
+        parts.append(
+            "<section class='card'><p class='eyebrow'>Narrative</p>"
+            f"<p>{esc(str(narrative.get('text', '')))}</p>"
+            f"<p class='src'>Provider: {esc(str(narrative.get('provider', '')))}"
+            ". Maths is deterministic code; the model researches and "
+            "narrates, and must cite evidence.</p></section>")
+    if report.get("current_workflow") or report.get("likely_cost_leaks"):
+        parts.append("<div class='cols'>")
+        if report.get("current_workflow"):
+            parts.append("<section class='card'><h2>Workflow inference</h2><ol>"
+                         + "".join(f"<li>{esc(s)}</li>"
+                                   for s in report["current_workflow"])
+                         + "</ol><p class='hint'>Inferred from workflow type "
+                           "and evidence. Confirm with the team.</p></section>")
+        if report.get("likely_cost_leaks"):
+            parts.append("<section class='card'><h2>Likely cost leaks</h2><ul>"
+                         + "".join(f"<li>{esc(s)}</li>"
+                                   for s in report["likely_cost_leaks"])
+                         + "</ul></section>")
+        parts.append("</div>")
+    if report.get("pages_checked"):
+        parts.append("<section class='card'><h2>Public pages checked</h2><ul>"
+                     + "".join(f"<li>{esc(pg['url'])}</li>"
+                               for pg in report["pages_checked"])
+                     + "</ul></section>")
+    parts.append("<section class='card'><h2>Evidence (sourced)</h2>")
+    if report.get("evidence"):
+        parts.append("<ul>" + "".join(
+            f"<li>[E{i + 1}] {esc(e['snippet'])} "
+            f"<span class='src'>({esc(e['source'])})</span></li>"
+            for i, e in enumerate(report["evidence"])) + "</ul>")
+    else:
+        parts.append("<p>No sourced evidence snippets yet.</p>")
+    parts.append("<h3>Competitors</h3>")
+    if report.get("competitors"):
+        parts.append("<ul>" + "".join(
+            f"<li>{esc(c['name'])} <span class='src'>({esc(c['basis'])})</span></li>"
+            for c in report["competitors"]) + "</ul>")
+    else:
+        parts.append("<p>None evidenced in public text or grounded research, "
+                     "so none are named. Guessing competitors would be "
+                     "invention.</p>")
+    parts.append("</section>")
+    if report.get("optimized_workflow"):
+        parts.append("<section class='card'><h2>Optimized workflow</h2><ul>"
+                     + "".join(f"<li>{esc(s)}</li>"
+                               for s in report["optimized_workflow"])
+                     + "</ul></section>")
+    if report.get("evidence_gaps"):
+        parts.append("<section class='card'><h2>Evidence gaps</h2><ul>"
+                     + "".join(f"<li>{esc(g)}</li>"
+                               for g in report["evidence_gaps"])
+                     + "</ul></section>")
+    if report.get("qualification_questions"):
+        parts.append("<section class='card'><h2>Qualification questions</h2>"
+                     "<p class='hint'>Verify the estimates before quoting "
+                     "them as real.</p><ul>"
+                     + "".join(f"<li>{esc(q)}</li>"
+                               for q in report["qualification_questions"])
+                     + "</ul></section>")
+    if report.get("pilot_plan"):
+        parts.append("<section class='card'><h2>14-day pilot plan</h2><ul>"
+                     + "".join(f"<li>{esc(s)}</li>"
+                               for s in report["pilot_plan"])
+                     + "</ul></section>")
+    parts.append(
+        "<details><summary>Full markdown report</summary>"
+        f"<pre>{esc(render_markdown(report))}</pre></details>"
+        "<p><a href='/'>Run another teardown</a></p>"
+        "<p class='footer'>Gemini researches through a Sprites connector. "
+        "Code calculates. Human approves.</p></main></body></html>")
+    return "".join(parts)
+
+
+def inputs_from_mapping(data: dict[str, Any]) -> Inputs:
+    allowed = set(Inputs.__dataclass_fields__) - {"supplied_fields"}
+    clean: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in allowed or value in ("", None):
+            continue
+        if key in ("brand", "website", "notes", "unit", "currency"):
+            clean[key] = str(value).strip()
+        else:
+            clean[key] = float(value)
+    clean = {k: v for k, v in clean.items() if v != ""}
+    return Inputs(**clean, supplied_fields=tuple(sorted(clean)))
+
+
+def _fetch_into(inp: Inputs, fetcher) -> tuple[str, str, bool, list]:
+    """Fetch inp.website read-only. Returns text, error, fetched, pages."""
+    try:
+        if fetcher is None:
+            bundle = fetch_website_bundle(inp.website)
+            return bundle["text"], "", True, bundle["pages"]
+        result = fetcher(inp.website)
+        if isinstance(result, dict) and "pages" in result:
+            pages = result["pages"]
+            return (result.get("text", chr(10).join(
+                pg.get("text", "") for pg in pages)), "", True, pages)
+        if isinstance(result, dict):
+            return result.get("text", ""), "", True, [result]
+        text = str(result)
+        return text, "", True, [{"url": inp.website, "title": "",
+                                  "headings": [], "meta_description": "",
+                                  "text": text, "links": []}]
+    except Exception as exc:  # fetch/SSRF/DNS failures all mean no evidence
+        return "", str(exc) or exc.__class__.__name__, False, []
+
+
+def process_request(data: dict[str, Any], fetcher=None,
+                    researcher=None) -> dict[str, Any]:
+    """Name-first entry point.
+
+    Only brand is required. Website/notes optional; manual cost drivers
+    are optional overrides. The agent fetches a supplied website,
+    researches the business by name with Gemini (grounded search first),
+    fetches a discovered website, classifies, estimates driver ranges,
+    and runs deterministic low/base/high maths with a 50% haircut.
+    fetcher/researcher are injectable for tests.
+    """
+    data = dict(data)
+    fetch_opt_out = data.pop("fetch_website", True) is False
+    research_opt_out = data.pop("research", True) is False
+    want_narrative = data.pop("narrative", False) in (True, "true", "1", "on", "yes")
+    inp = inputs_from_mapping(data)
+    if not inp.brand.strip():
+        raise ValueError("brand is required")
+    outside_text, fetch_error, fetched, pages = "", "", False, []
+    if inp.website and not fetch_opt_out:
+        outside_text, fetch_error, fetched, pages = _fetch_into(inp, fetcher)
+    preliminary = classify_site(
+        " ".join([inp.notes, outside_text]), inp.brand, inp.website)
+    research: dict[str, Any] | None = None
+    # A clear portfolio/blog needs no research spend to refuse honestly.
+    if not research_opt_out and preliminary["site_type"] not in (
+            "personal portfolio", "content / blog"):
+        try:
+            research = (researcher or gemini_research)(
+                inp.brand, inp.website, inp.notes)
+        except Exception:
+            research = None
+    if research and not inp.website and research.get("website") \
+            and not fetch_opt_out:
+        found = str(research["website"]).strip()
+        if found.startswith(("http://", "https://")):
+            candidate = replace(inp, website=found)
+            text, error, ok, found_pages = _fetch_into(candidate, fetcher)
+            research = {**research, "website_found": found,
+                        "website_fetch_error": error}
+            if ok:
+                inp, outside_text, fetched, pages = \
+                    candidate, text, True, found_pages
+                fetch_error = ""
+    report = build_report(inp, outside_text, website_fetched=fetched,
+                          fetch_error=fetch_error, pages=pages,
+                          research=research)
+    if want_narrative:
+        report["narrative"] = model_narrative(report)
+    return report
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/health":
+            self._send(b'{"ok": true}', "application/json")
+        elif self.path == "/api/provider-status":
+            self._send(json.dumps(provider_status(), indent=2).encode(),
+                       "application/json")
+        elif self.path in ("/", "/index.html"):
+            self._send(FORM_HTML.encode(), "text/html; charset=utf-8")
+        else:
+            self._send(b"not found", "text/plain", 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            if self.path in ("/api/teardown", "/connector/event"):
+                # Connector-ready: any Sprites connector or webhook can POST
+                # the same JSON shape the CLI accepts. Nothing is sent out.
+                data = json.loads(raw.decode("utf-8") or "{}")
+                if self.path == "/connector/event":
+                    data = data.get("payload", data)
+                report = process_request(data)
+                self._send(json.dumps(report, indent=2).encode(), "application/json")
+            elif self.path == "/teardown":
+                form = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+                report = process_request(form)
+                self._send(render_result_html(report).encode(),
+                           "text/html; charset=utf-8")
+            else:
+                self._send(b"not found", "text/plain", 404)
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send(json.dumps({"error": str(exc)}).encode(),
+                       "application/json", 400)
+
+    def log_message(self, *_args: Any) -> None:
+        pass
+
+
+def serve(host: str, port: int) -> None:
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"Cost Ops Level 0 Agent on http://{host}:{port}")
+    server.serve_forever()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Cost Ops Level 0 Agent")
+    p.add_argument("--brand", default="", help="business name (only required input)")
+    p.add_argument("--website", default="")
+    p.add_argument("--notes", default="")
+    p.add_argument("--unit", default=None, help="optional override; inferred from workflow")
+    p.add_argument("--volume-per-day", type=float, default=None, help="optional override; estimated if omitted")
+    p.add_argument("--operating-days", type=float, default=None)
+    p.add_argument("--manual-minutes", type=float, default=None, help="optional override")
+    p.add_argument("--target-minutes", type=float, default=None, help="optional override")
+    p.add_argument("--wage-per-hour", type=float, default=None, help="optional override")
+    p.add_argument("--currency", default=None)
+    p.add_argument("--failure-rate", type=float, default=None, help="optional override")
+    p.add_argument("--cost-per-failure", type=float, default=None, help="optional override")
+    p.add_argument("--failure-reduction", type=float, default=None)
+    p.add_argument("--haircut", type=float, default=None)
+    p.add_argument("--pilot-cost", type=float, default=None)
+    p.add_argument("--input", help="JSON file with Inputs fields")
+    p.add_argument("--fetch", action="store_true",
+                   help="(default) read-only fetch of --website")
+    p.add_argument("--no-fetch", action="store_true",
+                   help="do not fetch supplied/discovered website")
+    p.add_argument("--no-research", action="store_true",
+                   help="skip Gemini research; estimate from website/notes "
+                        "evidence plus workflow benchmarks")
+    p.add_argument("--narrative", action="store_true",
+                   help="add evidence-cited narrative: Gemini Sprites connector, DeepSeek "
+                        "Sprites connector first, Gemini fallback, then "
+                        "deterministic summary")
+    p.add_argument("--gemini", action="store_true",
+                   help="alias for --narrative")
+    p.add_argument("--provider-status", action="store_true",
+                   help="print narrative provider discovery status and exit")
+    p.add_argument("--json", action="store_true", help="output JSON instead of Markdown")
+    p.add_argument("--out", help="write output to this file as well as stdout")
+    p.add_argument("--serve", action="store_true", help="run the web demo")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8080)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.provider_status:
+        print(json.dumps(provider_status(), indent=2))
+        return 0
+    if args.serve:
+        serve(args.host, args.port)
+        return 0
+
+    if args.input:
+        data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    else:
+        data = {"brand": args.brand, "website": args.website,
+                "notes": args.notes, "unit": args.unit,
+                "volume_per_day": args.volume_per_day,
+                "operating_days_per_month": args.operating_days,
+                "manual_minutes_per_unit": args.manual_minutes,
+                "target_minutes_per_unit": args.target_minutes,
+                "wage_per_hour": args.wage_per_hour,
+                "currency": args.currency,
+                "failure_rate": args.failure_rate,
+                "cost_per_failure": args.cost_per_failure,
+                "failure_reduction": args.failure_reduction,
+                "haircut": args.haircut, "pilot_cost": args.pilot_cost}
+        data = {k: v for k, v in data.items() if v not in (None, "")}
+    if args.no_fetch:
+        data["fetch_website"] = False
+    if args.no_research:
+        data["research"] = False
+    try:
+        report = process_request(data)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.narrative or args.gemini:
+        report["narrative"] = model_narrative(report)
+
+    if args.json:
+        output = json.dumps(report, indent=2)
+    else:
+        output = render_markdown(report)
+        if "narrative" in report:
+            n = report["narrative"]
+            output += (f"\n## Narrative ({n['provider']})\n\n{n['text']}\n")
+
+    print(output)
+    if args.out:
+        Path(args.out).write_text(output + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

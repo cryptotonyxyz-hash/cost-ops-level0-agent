@@ -1,0 +1,91 @@
+# Cost Ops Level 0 Agent
+
+A personal operations agent built for Fly.io Hack-mas (Dec 26, 2026 to Jan 1, 2027).
+
+**Give it only a business name.** Website and notes are optional, and nobody has to know the business's volume, minutes or wages. The agent researches independently: Google Gemini, reached through a connected Sprites connector so the key never enters the Sprite, searches with Google Search grounding when supported (otherwise its knowledge is labelled UNVERIFIED), finds the official website, and the agent reads the homepage plus public detail pages such as about, services, pricing, contact and FAQ. It classifies the business first. A personal portfolio, a blog, an unidentified name, or thin evidence gets qualification questions and no cost model. For an operational business it separates sourced evidence from inference, names competitors only when evidenced in public text or grounded research, estimates every cost driver (volume, manual minutes, target minutes, wage, failure rate, cost per failure) as a low/base/high range with basis and rationale, and runs deterministic maths on all three scenarios with a 50 percent haircut. Manual inputs still exist, collapsed in the UI as optional overrides for anyone who knows a real figure.
+
+This is the Level 0 method an operations specialist uses before asking a business for internal data: research from outside, model what the workflow may cost, show the uncertainty honestly, then qualify the numbers with the team.
+
+## Why it is honest by design
+
+- Estimates are ranges, not fake precision. Every driver shows low/base/high, its basis (grounded research, public scale signal, workflow benchmark, or manual override) and its rationale.
+- Low/base/high are stress scenarios: all drivers move together, so the saving range is wide on purpose.
+- A 50 percent haircut is applied to gross saving in every scenario before any headline number.
+- Gemini research without grounded sources is labelled UNVERIFIED everywhere it matters. Competitors are never guessed.
+- A portfolio or unidentified business is refused. The agent estimates drivers only after evidencing an operational business; it does not invent a business to cost.
+- Qualification questions tell you exactly which estimates to verify first.
+- Nothing is sent anywhere. No customer message, no email, no spend.
+- Gemini researches and writes the evidence-cited narrative; deterministic code does all the maths. Narrative output that invents costs on a refusal, or skips evidence citations, is rejected and replaced with a deterministic cited summary.
+
+## Run it
+
+No dependencies. Python 3.10 or newer.
+
+Name only (researches by itself):
+
+```bash
+python3 agent.py --brand "Heyfood"
+```
+
+Name plus website, or with a known figure as an override:
+
+```bash
+python3 agent.py --brand "Example Logistics" --website https://example.com
+python3 agent.py --brand "Example Logistics" --volume-per-day 350
+```
+
+Fictional sample (works without research):
+
+```bash
+python3 agent.py --input examples/sample-input.json --no-research
+```
+
+Add `--json` for machine-readable output, `--out report.md` to save, `--no-fetch` to skip website reading, `--no-research` to estimate from website/notes evidence plus workflow benchmarks only.
+
+Web demo:
+
+```bash
+python3 agent.py --serve --host 0.0.0.0 --port 8080
+```
+
+The page is name-first, mobile-first, ink/cream/gold with Bricolage Grotesque, Instrument Sans and Space Mono. Sample 1 researches a business by name only. Sample 2 is a real personal portfolio and must refuse. Sample 3 is a clearly fictional logistics business. Cost inputs live in a collapsed overrides section. API routes: `GET /health`, `GET /api/provider-status`, `POST /api/teardown` with JSON such as `{"brand": "Heyfood"}` (add `"narrative": true` for the cited narrative, `"research": false` to skip Gemini research), and `POST /connector/event` accepting `{"payload": {...}}`.
+
+## Gemini Sprites connector: research and narrative
+
+Preferred route is Google Gemini through the connected Sprites connector, granted to this Sprite, so the key lives in the connector outside the Sprite and this code never sees, asks for, or stores it. Inside the Sprite it calls:
+
+`POST $SPRITES_GEMINI_GATEWAY/v1beta/models/$GEMINI_MODEL:generateContent`
+
+Research sends the `google_search` grounding tool first and parses grounding sources from the response. If grounding is unsupported or returns no sources, one knowledge call is made and labelled UNVERIFIED. `SPRITES_GEMINI_GATEWAY` is configurable; its documented default for this Sprite is `http://sprite.internal/v1/gateway/gemini/Am57Fr8X0f48ZWLPYBy6Dg`. `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite`. Connector requests send no credential header; the gateway attaches the connector credential. Set `COST_OPS_RESEARCH=off` to disable research.
+
+On the public Fly Machine there is no Sprite, so `sprite.internal` does not resolve. There, research falls back to the direct Gemini API when `GEMINI_API_KEY` is set in the environment or Fly secret store, never in code: same `google_search` grounding first, same parsing, same grounded/UNVERIFIED labels, provider reported as `gemini-direct`. Grounded search is tried on both transports before any knowledge-only call.
+
+Other fallbacks remain: DeepSeek or another OpenAI-compatible API through a Sprites Custom API connector for narrative, then direct Gemini narrative with `GEMINI_API_KEY`. With no model route available the agent still estimates from website/notes evidence plus workflow benchmarks and writes a deterministic cited narrative, so the demo never depends on a key. Check the active route any time:
+
+```bash
+python3 agent.py --provider-status
+python3 agent.py --brand "Heyfood" --narrative
+```
+
+See `.env.example`.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Files
+
+- `agent.py` the whole agent: research, estimation, cost model, workflow mapper, premium web demo, connector endpoint.
+- `examples/sample-input.json` fictional logistics input, name and notes only.
+- `examples/sample-output.md` generated sample teardown.
+- `tests/test_agent.py` hand-checked maths and behaviour tests.
+- `DEPLOY-FLY-SPRITE.md` how to run this on a Fly Sprite.
+- `SUBMISSION.md` Hack-mas submission draft.
+- `DEMO-SCRIPT.md` 60 second recording script.
+- `LINKEDIN-POST.md` first person LinkedIn draft tagging @flydotio.
+
+## Sample result
+
+Fictional logistics brand, name and notes only. The agent estimates 50/200/600 orders per day, 6/8/12 manual minutes, 3/4/6 target minutes, ₦1,500/₦2,500/₦4,000 per staff hour, 4/8/15 percent failure rate and ₦800/₦1,500/₦3,000 per failure. Base current cost ₦453.33 per order, target ₦226.67, conservative saving after haircut ₦113.33 per order, about ₦589,333 per month at the base volume, with low/high stress scenarios either side. All figures are estimates until qualified with the business.

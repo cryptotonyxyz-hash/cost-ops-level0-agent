@@ -1,0 +1,782 @@
+import json
+import os
+import sys
+import unittest
+import unittest.mock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from agent import (  # noqa: E402
+    Inputs,
+    build_cost_model,
+    build_report,
+    detect_workflow,
+    gemini_narrative,
+    inputs_from_mapping,
+    render_markdown,
+)
+
+
+class CostModelTests(unittest.TestCase):
+    def test_hand_checked_maths(self):
+        # 8 min at 2500/hour = 333.33; 8% x 1500 = 120; total 453.33
+        # 4 min = 166.67; failures halved = 60; total 226.67
+        # gross saving 226.67; 50% haircut -> 113.33 per unit
+        m = build_cost_model(Inputs(brand="Sample"))
+        self.assertAlmostEqual(m.current_handling_per_unit, 333.333, places=2)
+        self.assertAlmostEqual(m.current_failure_per_unit, 120.0)
+        self.assertAlmostEqual(m.current_total_per_unit, 453.333, places=2)
+        self.assertAlmostEqual(m.optimized_total_per_unit, 226.667, places=2)
+        self.assertAlmostEqual(m.conservative_saving_per_unit, 113.333, places=2)
+        self.assertAlmostEqual(m.units_per_month, 9100)
+        self.assertAlmostEqual(m.conservative_monthly_saving, 340 / 3 * 9100, delta=1)
+
+    def test_break_even(self):
+        m = build_cost_model(Inputs(brand="Sample", pilot_cost=350000))
+        self.assertAlmostEqual(m.pilot_break_even_units, 350000 / 113.333, delta=1)
+        self.assertGreater(m.pilot_break_even_days, 0)
+
+    def test_no_saving_no_break_even(self):
+        m = build_cost_model(Inputs(
+            brand="Sample", manual_minutes_per_unit=4, target_minutes_per_unit=4,
+            failure_rate=0,
+        ))
+        self.assertEqual(m.conservative_saving_per_unit, 0)
+        self.assertIsNone(m.pilot_break_even_units)
+
+    def test_invalid_inputs_rejected(self):
+        with self.assertRaises(ValueError):
+            build_cost_model(Inputs(brand=""))
+        with self.assertRaises(ValueError):
+            build_cost_model(Inputs(brand="X", failure_rate=1.5))
+        with self.assertRaises(ValueError):
+            build_cost_model(Inputs(
+                brand="X", manual_minutes_per_unit=4, target_minutes_per_unit=8))
+
+
+class ReportTests(unittest.TestCase):
+    def test_logistics_detection_and_signals(self):
+        report = build_report(Inputs(
+            brand="Sample Logistics (fictional)",
+            notes="Delivery by WhatsApp and phone, reviews mention delay and no rider, spreadsheet tracking.",
+        ))
+        self.assertEqual(report["workflow_type"], "logistics")
+        self.assertTrue(report["evidence_signals"])
+        md = render_markdown(report)
+        for needle in ("Plain verdict", "Assumptions", "haircut",
+                       "14-day pilot plan", "not company data",
+                       "Qualification questions"):
+            self.assertIn(needle, md)
+
+    def test_recruitment_detection(self):
+        name, _ = detect_workflow("recruitment agency, applicant screening, jobs portal")
+        self.assertEqual(name, "recruitment")
+
+    def test_generic_fallback(self):
+        name, template = detect_workflow("a small local business")
+        self.assertEqual(name, "generic operations")
+        self.assertTrue(template["stages"])
+
+    def test_inputs_from_mapping_coerces_numbers(self):
+        inp = inputs_from_mapping({"brand": "X", "volume_per_day": "100",
+                                   "unknown_field": "ignored"})
+        self.assertEqual(inp.volume_per_day, 100.0)
+
+    def test_gemini_without_key_returns_none(self):
+        old = os.environ.pop("GEMINI_API_KEY", None)
+        try:
+            self.assertIsNone(gemini_narrative(build_report(Inputs(brand="X"))))
+        finally:
+            if old is not None:
+                os.environ["GEMINI_API_KEY"] = old
+
+    def test_report_is_json_serialisable(self):
+        json.dumps(build_report(Inputs(brand="X")))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+PORTFOLIO_TEXT = (
+    "Muiz Anthony Portfolio. About me: I am a operations specialist. "
+    "My projects and selected work, my skills and my experience. "
+    "Hire me. Download my resume. Get in touch with me."
+)
+EXPLICIT = {
+    "volume_per_day": 5, "manual_minutes_per_unit": 15,
+    "target_minutes_per_unit": 5, "wage_per_hour": 2500,
+    "failure_rate": 0.08, "cost_per_failure": 1500,
+}
+
+
+class ClassificationGateTests(unittest.TestCase):
+    def test_portfolio_refused_even_with_explicit_inputs(self):
+        from agent import process_request
+        seen = []
+        def fake_fetch(url):
+            seen.append(url)
+            return PORTFOLIO_TEXT
+        report = process_request(
+            {"brand": "Muiz Anthony Portfolio",
+             "website": "https://muizanthonyportfolio.vercel.app",
+             "notes": "Portfolio website, enquiries by email and WhatsApp",
+             "unit": "enquiry", **EXPLICIT}, fetcher=fake_fetch)
+        self.assertEqual(seen, ["https://muizanthonyportfolio.vercel.app"])  # fetched by default
+        self.assertEqual(report["status"], "needs_qualification")
+        self.assertIsNone(report["cost_model"])
+        self.assertEqual(report["site_classification"]["site_type"],
+                         "personal portfolio")
+        self.assertTrue(report["qualification_questions"])
+        md = render_markdown(report)
+        self.assertIn("No cost model", md)
+        self.assertNotIn("₦745", md)
+
+    def test_operational_site_without_manual_inputs_estimated(self):
+        # Tony's redesign: user enters name/website only; agent estimates.
+        from agent import process_request
+        report = process_request(
+            {"brand": "Example Logistics", "website": "https://example.com"},
+            fetcher=lambda url: "Logistics delivery dispatch rider courier "
+                                "book now, customers, opening hours",
+            researcher=lambda *a: None)
+        self.assertEqual(report["status"], "modelled")
+        self.assertEqual(report["missing_inputs"], [])
+        drivers = report["estimates"]["drivers"]
+        for name in ("volume_per_day", "manual_minutes_per_unit",
+                     "target_minutes_per_unit", "wage_per_hour",
+                     "failure_rate", "cost_per_failure"):
+            self.assertLessEqual(drivers[name]["low"], drivers[name]["base"])
+            self.assertLessEqual(drivers[name]["base"], drivers[name]["high"])
+            self.assertTrue(drivers[name]["rationale"])
+            self.assertFalse(drivers[name]["verified"])
+        scen = report["cost_model"]["scenarios"]
+        self.assertLess(scen["low"]["conservative_monthly_saving"],
+                        scen["base"]["conservative_monthly_saving"])
+        self.assertLess(scen["base"]["conservative_monthly_saving"],
+                        scen["high"]["conservative_monthly_saving"])
+
+    def test_operational_site_with_explicit_inputs_costed(self):
+        from agent import process_request
+        report = process_request(
+            {"brand": "Example Logistics", "website": "https://example.com",
+             "unit": "order", **EXPLICIT,
+             "volume_per_day": 350, "manual_minutes_per_unit": 8,
+             "target_minutes_per_unit": 4},
+            fetcher=lambda url: "Logistics delivery dispatch rider courier "
+                                "book now, customers, opening hours",
+            researcher=lambda *a: None)
+        self.assertEqual(report["status"], "modelled")
+        self.assertAlmostEqual(
+            report["cost_model"]["current_total_per_unit"], 453.333, places=2)
+
+    def test_fetch_failure_refused_not_invented(self):
+        from agent import process_request
+        def boom(url):
+            raise ValueError("host does not resolve")
+        report = process_request(
+            {"brand": "X Logistics", "website": "https://nope.example",
+             **EXPLICIT}, fetcher=boom, researcher=lambda *a: None)
+        self.assertIsNone(report["cost_model"])
+        self.assertIn("could not be read", report["refusal_reason"])
+
+    def test_insufficient_evidence_refused(self):
+        from agent import classify_site, process_request
+        self.assertFalse(classify_site("Welcome to our website")["operational"])
+        report = process_request(
+            {"brand": "Mystery", "website": "https://example.com", **EXPLICIT},
+            fetcher=lambda url: "Welcome. Home. Contact.",
+            researcher=lambda *a: None)
+        self.assertIsNone(report["cost_model"])
+
+    def test_no_website_no_notes_refused_in_web_flow(self):
+        from agent import process_request
+        report = process_request({"brand": "Mystery", **EXPLICIT},
+                                 researcher=lambda *a: None)
+        self.assertIsNone(report["cost_model"])
+
+    def test_form_has_no_invented_default_values(self):
+        from agent import FORM_HTML
+        self.assertNotIn('value="350"', FORM_HTML)
+        self.assertNotIn('value="8"', FORM_HTML)
+        self.assertNotIn("Sample Logistics", FORM_HTML)
+
+    def test_private_url_fetch_refused(self):
+        from agent import fetch_website_text
+        with self.assertRaises(ValueError):
+            fetch_website_text("http://127.0.0.1:8080/")
+
+
+class Level0EvidenceTests(unittest.TestCase):
+    def _pages(self):
+        return {
+            "https://example.com": {
+                "url": "https://example.com", "title": "Example Logistics",
+                "headings": ["Delivery across Lagos"], "meta_description": "",
+                "text": "Logistics delivery dispatch rider courier. "
+                        "Book a delivery on WhatsApp. Opening hours 8 to 6.",
+                "links": [
+                    {"url": "https://example.com/pricing", "label": "Pricing"},
+                    {"url": "https://example.com/login", "label": "Login"},
+                    {"url": "https://other.example/about", "label": "About"},
+                    {"url": "https://example.com/contact", "label": "Contact"},
+                ]},
+            "https://example.com/pricing": {
+                "url": "https://example.com/pricing", "title": "Pricing",
+                "headings": [], "meta_description": "",
+                "text": "Price list for delivery orders. Refund policy here.",
+                "links": []},
+            "https://example.com/contact": {
+                "url": "https://example.com/contact", "title": "Contact",
+                "headings": [], "meta_description": "",
+                "text": "Call us by phone. Complaints and reviews answered.",
+                "links": []},
+        }
+
+    def test_bundle_reads_public_detail_pages_same_host_only(self):
+        from agent import fetch_website_bundle
+        pages = self._pages()
+        bundle = fetch_website_bundle(
+            "https://example.com", page_fetcher=lambda u: pages[u])
+        urls = [pg["url"] for pg in bundle["pages"]]
+        self.assertIn("https://example.com/pricing", urls)
+        self.assertIn("https://example.com/contact", urls)
+        self.assertNotIn("https://example.com/login", urls)
+        self.assertFalse(any("other.example" in u for u in urls))
+
+    def test_evidence_sourced_and_competitors_not_guessed(self):
+        from agent import process_request
+        pages = self._pages()
+        from agent import fetch_website_bundle
+        report = process_request(
+            {"brand": "Example Logistics", "website": "https://example.com",
+             "unit": "order", **EXPLICIT, "volume_per_day": 350,
+             "manual_minutes_per_unit": 8, "target_minutes_per_unit": 4},
+            fetcher=lambda u: fetch_website_bundle(
+                u, page_fetcher=lambda x: pages[x]),
+            researcher=lambda *a: None)
+        self.assertEqual(report["status"], "modelled")
+        self.assertTrue(report["pages_checked"])
+        self.assertTrue(all(e["source"].startswith("https://")
+                            for e in report["evidence"]))
+        self.assertEqual(report["competitors"], [])
+        self.assertTrue(report["workflow_inference"])
+        self.assertIn("inference", report["workflow_inference"][0]["basis"])
+        md = render_markdown(report)
+        for needle in ("Public pages checked", "Evidence (sourced",
+                       "Competitors", "None evidenced",
+                       "Workflow inference", "Estimated cost drivers", "Basis:"):
+            self.assertIn(needle, md)
+
+    def test_competitor_only_when_explicitly_named(self):
+        from agent import extract_competitors
+        self.assertEqual(extract_competitors("We deliver fast in Lagos."), [])
+        found = extract_competitors("Competitor: FastDispatch, CityRiders.")
+        self.assertEqual([c["name"] for c in found],
+                         ["FastDispatch", "CityRiders"])
+
+    def test_portfolio_bundle_still_refused_with_evidence(self):
+        from agent import process_request
+        report = process_request(
+            {"brand": "Muiz Anthony", "website": "https://example.com",
+             **EXPLICIT},
+            fetcher=lambda u: {"pages": [{
+                "url": u, "title": "Muiz Anthony Portfolio", "headings": [],
+                "meta_description": "", "text": PORTFOLIO_TEXT, "links": []}],
+                "text": PORTFOLIO_TEXT})
+        self.assertIsNone(report["cost_model"])
+        self.assertEqual(report["site_classification"]["site_type"],
+                         "personal portfolio")
+        self.assertTrue(report["evidence"])
+
+
+class FetchPageRegressionTests(unittest.TestCase):
+    def test_fetch_page_parses_links_and_bundle_follows_them(self):
+        # Regression: live fetch_error "name 'links' is not defined".
+        import agent
+        from unittest.mock import patch
+        html_pages = {
+            "https://example.com": (
+                "<html><head><title>Muiz Anthony Portfolio</title></head>"
+                "<body><h1>Portfolio</h1><p>About me. My projects. "
+                "Hire me. Resume.</p>"
+                '<a href="/about">About</a>'
+                '<a href="https://other.example/x">Other</a>'
+                "</body></html>"),
+            "https://example.com/about": (
+                "<html><head><title>About</title></head><body>"
+                "<p>About me, portfolio of projects.</p></body></html>"),
+        }
+
+        class FakeResponse:
+            def __init__(self, url):
+                self._url = url
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def geturl(self):
+                return self._url
+            def read(self, n=-1):
+                return html_pages[self._url].encode()
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                return FakeResponse(request.full_url)
+
+        with patch.object(agent, "_assert_public_url", lambda url: None), \
+                patch.object(agent.urllib.request, "build_opener",
+                             lambda *a, **k: FakeOpener()):
+            page = agent.fetch_page("https://example.com")
+            self.assertEqual(page["title"], "Muiz Anthony Portfolio")
+            self.assertIn({"url": "https://example.com/about",
+                           "label": "About"}, page["links"])
+            bundle = agent.fetch_website_bundle("https://example.com")
+            self.assertEqual([p["url"] for p in bundle["pages"]],
+                             ["https://example.com",
+                              "https://example.com/about"])
+            report = agent.process_request(
+                {"brand": "Muiz Anthony Portfolio",
+                 "website": "https://example.com"})
+        self.assertIsNone(report["cost_model"])
+        self.assertEqual(report["site_classification"]["site_type"],
+                         "personal portfolio")
+        self.assertNotIn("fetch_error", report)
+
+
+class NarrativeProviderTests(unittest.TestCase):
+    def _refusal(self):
+        from agent import process_request
+        return process_request(
+            {"brand": "Muiz Anthony Portfolio",
+             "website": "https://muizanthonyportfolio.vercel.app"},
+            fetcher=lambda url: PORTFOLIO_TEXT,
+            researcher=lambda *a: None)
+
+    def test_gateway_discovery_parses_connected_only(self):
+        from agent import _gateway_from_find_result
+        good = {"match": "connected", "connector": {
+            "gateway_base_url":
+            "http://sprite.internal/v1/gateway/custom_api/conn_123"}}
+        self.assertEqual(_gateway_from_find_result(good),
+                         "http://sprite.internal/v1/gateway/custom_api/conn_123")
+        restricted = {"match": "restricted", "connector": {
+            "gateway_base_url":
+            "http://sprite.internal/v1/gateway/custom_api/conn_123"}}
+        self.assertIsNone(_gateway_from_find_result(restricted))
+        evil = {"match": "connected", "connector": {
+            "gateway_base_url": "https://evil.example/v1/gateway/x/y"}}
+        self.assertIsNone(_gateway_from_find_result(evil))
+
+    def test_env_gateway_override_no_key_needed(self):
+        import agent
+        with unittest.mock.patch.dict(os.environ, {
+                "COST_OPS_CONNECTOR_GATEWAY_BASE_URL":
+                "http://sprite.internal/v1/gateway/custom_api/conn_9"}):
+            self.assertEqual(
+                agent.discover_connector_gateway(),
+                "http://sprite.internal/v1/gateway/custom_api/conn_9")
+
+    def test_deepseek_call_sends_no_authorization(self):
+        import agent
+        seen = {}
+        def fake_post(url, payload, headers):
+            seen.update(url=url, payload=payload, headers=headers)
+            return {"choices": [{"message": {"content":
+                    "No cost model was built. Evidence [E1] shows a "
+                    "portfolio, so supply an operation and explicit "
+                    "inputs before costing anything at all."}}]}
+        with unittest.mock.patch.object(agent, "_post_json", fake_post):
+            text = agent.deepseek_connector_narrative(
+                self._refusal(),
+                gateway="http://sprite.internal/v1/gateway/custom_api/conn_9")
+        self.assertIn("[E1]", text)
+        self.assertTrue(seen["url"].endswith("/chat/completions"))
+        self.assertNotIn("Authorization", seen["headers"])
+        self.assertEqual(seen["payload"]["model"], "deepseek-chat")
+        prompt = seen["payload"]["messages"][0]["content"]
+        self.assertIn("cost_model is null", prompt)
+        self.assertIn("[E1]", prompt)
+
+    def test_sprites_gemini_gateway_default_and_env_override(self):
+        import agent
+        seen = []
+        def fake_post(url, payload, headers):
+            seen.append((url, payload, headers))
+            return {"candidates": [{"content": {"parts": [
+                {"text": "No cost model. Evidence [E1] is a portfolio. "},
+                {"text": "Supply explicit operational inputs first."}]}}]}
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPRITES_GEMINI_GATEWAY", None)
+            text = agent.sprites_gemini_narrative(self._refusal())
+        self.assertIn("[E1]", text)
+        self.assertEqual(seen[0][0],
+            "http://sprite.internal/v1/gateway/gemini/"
+            "Am57Fr8X0f48ZWLPYBy6Dg/v1beta/models/"
+            "gemini-3.5-flash-lite:generateContent")
+        self.assertEqual(seen[0][2], {})
+        self.assertIn("cost_model is null",
+                      seen[0][1]["contents"][0]["parts"][0]["text"])
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, {
+                    "SPRITES_GEMINI_GATEWAY":
+                    "http://sprite.internal/v1/gateway/gemini/other/",
+                    "GEMINI_MODEL": "gemini-test"}):
+            agent.sprites_gemini_narrative(self._refusal())
+        self.assertEqual(seen[1][0],
+            "http://sprite.internal/v1/gateway/gemini/other/v1beta/"
+            "models/gemini-test:generateContent")
+
+    def test_sprites_gemini_is_first_auto_route(self):
+        import agent
+        good = lambda r: ("No cost model. Evidence [E1] shows a portfolio, "
+                          "so explicit operational inputs are required.")
+        with unittest.mock.patch.object(
+                agent, "sprites_gemini_narrative", good), \
+                unittest.mock.patch.dict(
+                    os.environ, {"COST_OPS_MODEL_PROVIDER": "auto"}):
+            result = agent.model_narrative(self._refusal())
+        self.assertEqual(result["provider"], "sprites-gemini-connector")
+
+    def test_invented_costs_in_narrative_rejected(self):
+        import agent
+        report = self._refusal()
+        self.assertFalse(agent.narrative_is_honest(
+            "Evidence [E1] aside, this saves ₦500 per enquiry and "
+            "₦20,000 per month easily for the owner.", report))
+        self.assertFalse(agent.narrative_is_honest(
+            "A long narrative with no evidence citation at all, just "
+            "confident claims about the business and its workflow.",
+            report))
+        with unittest.mock.patch.dict(
+                os.environ, {"COST_OPS_MODEL_PROVIDER": "none"}):
+            result = agent.model_narrative(report)
+        self.assertIn("deterministic", result["provider"])
+        self.assertIn("No cost model", result["text"])
+        self.assertNotIn("₦", result["text"])
+
+    def test_dishonest_model_output_falls_back(self):
+        import agent
+        report = self._refusal()
+        bad = lambda r: ("[E1] Great news, saving ₦999 per enquiry, "
+                         "about ₦50,000 per month, guaranteed.")
+        with unittest.mock.patch.object(
+                agent, "deepseek_connector_narrative", bad), \
+                unittest.mock.patch.dict(
+                    os.environ, {"COST_OPS_MODEL_PROVIDER": "deepseek"}):
+            result = agent.model_narrative(report)
+        self.assertIn("rejected", result["provider"])
+        self.assertEqual(result["rejected_providers"],
+                         ["deepseek-connector"])
+        self.assertNotIn("₦999", result["text"])
+
+    def test_process_request_narrative_opt_in(self):
+        from agent import process_request
+        with unittest.mock.patch.dict(
+                os.environ, {"COST_OPS_MODEL_PROVIDER": "none"}):
+            report = process_request(
+                {"brand": "Muiz Anthony Portfolio",
+                 "website": "https://muizanthonyportfolio.vercel.app",
+                 "narrative": True},
+                fetcher=lambda url: PORTFOLIO_TEXT,
+                researcher=lambda *a: None)
+        self.assertIsNone(report["cost_model"])
+        self.assertIn("No cost model", report["narrative"]["text"])
+        self.assertTrue(report["narrative"]["citations"])
+
+    def test_provider_status_never_exposes_key(self):
+        import agent
+        with unittest.mock.patch.dict(os.environ, {
+                "GEMINI_API_KEY": "secret-value-must-not-appear",
+                "COST_OPS_CONNECTOR_DISCOVERY": "off"}):
+            agent._discovery_cache.clear()
+            status = agent.provider_status()
+        self.assertTrue(status["gemini_key_configured"])
+        self.assertNotIn("secret-value-must-not-appear", json.dumps(status))
+
+
+class DemoUiTests(unittest.TestCase):
+    def test_sample_buttons_present_and_no_form_defaults(self):
+        from agent import FORM_HTML
+        self.assertIn("sample-portfolio", FORM_HTML)
+        self.assertIn("portfolio refusal", FORM_HTML)
+        self.assertIn("sample-logistics", FORM_HTML)
+        self.assertIn("fictional logistics", FORM_HTML)
+        self.assertIn("FICTIONAL DEMO DATA", FORM_HTML)
+        self.assertNotIn('value="350"', FORM_HTML)
+
+    def test_result_html_refusal_and_modelled(self):
+        import agent
+        # Hermetic even inside a Sprite with a real connector attached.
+        env = unittest.mock.patch.dict(
+            os.environ, {"COST_OPS_MODEL_PROVIDER": "none"})
+        env.start(); self.addCleanup(env.stop)
+        refusal = agent.process_request(
+            {"brand": "Muiz Anthony Portfolio",
+             "website": "https://muizanthonyportfolio.vercel.app",
+             "narrative": True},
+            fetcher=lambda url: PORTFOLIO_TEXT,
+            researcher=lambda *a: None)
+        page = agent.render_result_html(refusal)
+        self.assertIn("No cost model. Honest refusal.", page)
+        self.assertIn("Evidence (sourced)", page)
+        self.assertIn("[E1]", page)
+        modelled = agent.process_request(
+            {"brand": "Fictional Logistics Co (demo sample)",
+             "notes": "Logistics delivery dispatch rider courier. "
+                      "WhatsApp intake, delay, no rider, spreadsheet.",
+             "unit": "order", "narrative": True,
+             **EXPLICIT, "volume_per_day": 350,
+             "manual_minutes_per_unit": 8, "target_minutes_per_unit": 4},
+            researcher=lambda *a: None)
+        self.assertEqual(modelled["status"], "modelled")
+        page = agent.render_result_html(modelled)
+        self.assertIn("₦453.33", page)
+        self.assertIn("Conservative saving", page)
+
+
+GROUNDED_RESEARCH = {
+    "mode": "grounded", "provider": "sprites-gemini-connector",
+    "identified": True, "operational": True, "workflow_type": "food",
+    "website": "https://heyfood.example",
+    "summary": "Food delivery platform. Orders by app, rider assignment, "
+               "1200 orders per day across Lagos.",
+    "evidence": [{"snippet": "Food delivery with rider assignment",
+                  "source": "https://source.example/heyfood"}],
+    "competitors": [{"name": "Chowdeck",
+                     "source": "https://source.example/heyfood"}],
+    "scale_signals": ["1200 orders per day"],
+    "estimates": {
+        "volume_per_day": {"range": [700, 1200, 1800],
+                           "rationale": "Stated daily order scale."},
+        "manual_minutes_per_unit": {"range": [3, 5, 8],
+                                    "rationale": "Exception handling."}},
+    "sources": [{"url": "https://source.example/heyfood",
+                 "title": "Heyfood profile"}],
+    "note": "Grounded in web sources.",
+}
+
+
+class NameFirstResearchTests(unittest.TestCase):
+    def test_name_only_grounded_research_models_and_fetches_found_site(self):
+        from agent import process_request
+        fetched = []
+        def fake_fetch(url):
+            fetched.append(url)
+            return ("Food restaurant menu order delivery rider. "
+                    "Order now, opening hours, customers.")
+        report = process_request({"brand": "Heyfood"}, fetcher=fake_fetch,
+                                 researcher=lambda *a: dict(GROUNDED_RESEARCH))
+        self.assertEqual(fetched, ["https://heyfood.example"])
+        self.assertEqual(report["status"], "modelled")
+        self.assertEqual(report["workflow_type"], "food")
+        self.assertEqual(report["research"]["mode"], "grounded")
+        self.assertEqual(report["estimates"]["drivers"]
+                         ["volume_per_day"]["base"], 1200)
+        self.assertIn("Chowdeck",
+                      [c["name"] for c in report["competitors"]])
+        self.assertTrue(any("source.example" in e["source"]
+                            for e in report["evidence"]))
+        json.dumps(report)  # scenarios must not be circular
+        md = render_markdown(report)
+        for needle in ("Independent research", "Estimated cost drivers",
+                       "low / base / high", "50% haircut"):
+            self.assertIn(needle, md)
+
+    def test_name_only_knowledge_research_labelled_unverified(self):
+        from agent import process_request
+        research = dict(GROUNDED_RESEARCH, mode="knowledge_unverified",
+                        website="", sources=[], competitors=[],
+                        note="Gemini model knowledge, UNVERIFIED.")
+        report = process_request({"brand": "Heyfood"},
+                                 researcher=lambda *a: research)
+        self.assertEqual(report["status"], "modelled")
+        self.assertTrue(any("UNVERIFIED" in g
+                            for g in report["evidence_gaps"]))
+        self.assertEqual(report["competitors"], [])
+
+    def test_name_only_unidentified_refused(self):
+        from agent import process_request
+        report = process_request(
+            {"brand": "Zqx Unknown Holdings"},
+            researcher=lambda *a: {
+                "mode": "knowledge_unverified", "identified": False,
+                "operational": False, "workflow_type": "", "website": "",
+                "summary": "Cannot identify.", "evidence": [],
+                "competitors": [], "scale_signals": [], "estimates": {},
+                "sources": [], "note": "UNVERIFIED"})
+        self.assertIsNone(report["cost_model"])
+        self.assertEqual(report["status"], "needs_qualification")
+
+    def test_manual_override_wins_every_scenario(self):
+        from agent import process_request
+        report = process_request(
+            {"brand": "Example Logistics", "volume_per_day": 999,
+             "notes": "Logistics delivery dispatch rider courier WhatsApp"},
+            researcher=lambda *a: None)
+        driver = report["estimates"]["drivers"]["volume_per_day"]
+        self.assertEqual((driver["low"], driver["base"], driver["high"]),
+                         (999, 999, 999))
+        self.assertTrue(driver["overridden"])
+        for scen in report["cost_model"]["scenarios"].values():
+            self.assertEqual(scen["units_per_month"], 999 * 26)
+
+    def test_gemini_grounding_payload_and_source_parsing(self):
+        import agent
+        seen = []
+        def fake_post(url, payload, headers):
+            seen.append((url, payload, headers))
+            return {"candidates": [{
+                "content": {"parts": [{"text": json.dumps({
+                    "identified": True, "operational": True,
+                    "workflow_type": "food", "website": "",
+                    "summary": "Food delivery.", "evidence": [],
+                    "competitors": [], "scale_signals": [],
+                    "estimates": {}})}]},
+                "groundingMetadata": {"groundingChunks": [
+                    {"web": {"uri": "https://source.example/x",
+                             "title": "Source X"}}]}}]}
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            research = agent.gemini_research("Heyfood")
+        self.assertEqual(research["mode"], "grounded")
+        self.assertEqual(research["sources"][0]["url"],
+                         "https://source.example/x")
+        self.assertEqual(seen[0][1]["tools"], [{"google_search": {}}])
+        self.assertEqual(seen[0][2], {})  # no credential header
+
+    def test_grounding_failure_falls_back_to_labelled_knowledge(self):
+        import agent
+        calls = []
+        def fake_post(url, payload, headers):
+            calls.append(payload)
+            if "tools" in payload:
+                return None  # grounding unsupported
+            return {"candidates": [{"content": {"parts": [{"text":
+                    json.dumps({"identified": True, "operational": True,
+                                "workflow_type": "logistics",
+                                "summary": "Delivery company."})} ]}}]}
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            research = agent.gemini_research("Example Logistics")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(research["mode"], "knowledge_unverified")
+        self.assertIn("UNVERIFIED", research["note"])
+
+    def test_direct_gemini_research_when_gateway_unavailable(self):
+        # Public Machine: sprite.internal does not resolve, but
+        # GEMINI_API_KEY is configured. Research must fall back to the
+        # direct Gemini API, grounded, with identical parsing/labels.
+        import agent
+        seen = []
+        def fake_post(url, payload, headers):
+            seen.append((url, payload, headers))
+            if "sprite.internal" in url:
+                return None  # gateway unreachable off-Sprite
+            return {"candidates": [{
+                "content": {"parts": [{"text": json.dumps({
+                    "identified": True, "operational": True,
+                    "workflow_type": "food",
+                    "website": "https://heyfood.example",
+                    "summary": "Food delivery platform.",
+                    "evidence": [], "competitors": [],
+                    "scale_signals": ["1200 orders per day"],
+                    "estimates": {}})}]},
+                "groundingMetadata": {"groundingChunks": [
+                    {"web": {"uri": "https://source.example/heyfood",
+                             "title": "Heyfood profile"}}]}}]}
+        env = {"GEMINI_API_KEY": "test-key-not-a-real-secret"}
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            research = agent.gemini_research("Heyfood")
+        self.assertEqual(research["mode"], "grounded")
+        self.assertEqual(research["provider"], "gemini-direct")
+        self.assertEqual(research["website"], "https://heyfood.example")
+        self.assertEqual(research["sources"][0]["url"],
+                         "https://source.example/heyfood")
+        direct = [s for s in seen if "generativelanguage" in s[0]]
+        self.assertEqual(len(direct), 1)
+        self.assertIn(":generateContent", direct[0][0])
+        self.assertEqual(direct[0][1]["tools"], [{"google_search": {}}])
+        self.assertEqual(direct[0][2],
+                         {"x-goog-api-key": "test-key-not-a-real-secret"})
+        # Connector attempt still sends no credential header.
+        self.assertEqual(seen[0][2], {})
+
+    def test_direct_gemini_knowledge_fallback_labelled_unverified(self):
+        import agent
+        def fake_post(url, payload, headers):
+            if "sprite.internal" in url or "tools" in payload:
+                return None  # gateway down; grounding quota/unsupported
+            return {"candidates": [{"content": {"parts": [{"text":
+                    json.dumps({"identified": True, "operational": True,
+                                "workflow_type": "food",
+                                "summary": "Food delivery."})} ]}}]}
+        env = {"GEMINI_API_KEY": "test-key-not-a-real-secret"}
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            research = agent.gemini_research("Heyfood")
+        self.assertEqual(research["mode"], "knowledge_unverified")
+        self.assertEqual(research["provider"], "gemini-direct")
+        self.assertIn("UNVERIFIED", research["note"])
+        self.assertEqual(research["sources"], [])
+
+    def test_ungrounded_gateway_answer_does_not_block_direct_grounding(self):
+        import agent
+        body = {"identified": True, "operational": True,
+                "workflow_type": "food", "summary": "Food delivery."}
+        def fake_post(url, payload, headers):
+            candidate = {"content": {"parts": [
+                {"text": json.dumps(body)}]}}
+            if "generativelanguage" in url:
+                candidate["groundingMetadata"] = {"groundingChunks": [
+                    {"web": {"uri": "https://source.example/x",
+                             "title": "Source X"}}]}
+            return {"candidates": [candidate]}
+        env = {"GEMINI_API_KEY": "test-key-not-a-real-secret"}
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            research = agent.gemini_research("Heyfood")
+        self.assertEqual(research["mode"], "grounded")
+        self.assertEqual(research["provider"], "gemini-direct")
+
+
+class PremiumUiTests(unittest.TestCase):
+    def test_name_first_premium_form(self):
+        from agent import FORM_HTML
+        for needle in ("Bricolage", "Instrument Sans", "Space Mono",
+                       "Business name", "sample-name",
+                       "research by name only", "details class=\"overrides\"",
+                       "Override my estimates", "estimated if blank",
+                       "prefers-reduced-motion", "Researching"):
+            self.assertIn(needle, FORM_HTML)
+        # Overrides are collapsed, not the main input method.
+        self.assertLess(FORM_HTML.index('id="brand"'),
+                        FORM_HTML.index('details class="overrides"'))
+        self.assertLess(FORM_HTML.index('details class="overrides"'),
+                        FORM_HTML.index('id="volume_per_day"'))
+
+    def test_result_dashboard_scenarios_and_estimates(self):
+        import agent
+        report = agent.process_request(
+            {"brand": "Heyfood"}, fetcher=lambda url: (
+                "Food restaurant menu order delivery rider order now"),
+            researcher=lambda *a: dict(GROUNDED_RESEARCH))
+        page = agent.render_result_html(report)
+        for needle in ("Where the money leaks", "Estimated drivers",
+                       "Conservative monthly saving by scenario", "scenario",
+                       "What Gemini found", "Workflow inference",
+                       "14-day pilot plan", "Bricolage"):
+            self.assertIn(needle, page)
