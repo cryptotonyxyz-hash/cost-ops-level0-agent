@@ -620,7 +620,7 @@ def extract_evidence(pages: list[dict[str, Any]], notes: str = "",
 
 
 def extract_competitors(text: str) -> list[dict[str, str]]:
-    """Competitors only when explicitly evidenced, never guessed.
+    """Explicitly evidenced competitors from public/supplied text only.
 
     Recognises supplied phrasing like "competitor: X", "competitors: X, Y"
     or "versus X" in notes/site text. Otherwise returns [] and the report
@@ -1006,26 +1006,46 @@ def _level0_fields(inp: Inputs, pages: list[dict[str, Any]],
                     "snippet": str(source.get("title") or source["url"])[:240],
                     "signals": "grounded source"})
     competitors = extract_competitors(" ".join([inp.notes, outside_text]))
-    if not competitors and research.get("mode") == "grounded":
+    for c in competitors:
+        c.setdefault("label", "evidenced in public/supplied text")
+    seen_names = {c["name"].strip().lower() for c in competitors}
+    mode = research.get("mode")
+    if mode in ("grounded", "knowledge_unverified"):
         for item in research.get("competitors") or []:
             if isinstance(item, dict) and item.get("name"):
-                competitors.append({
-                    "name": str(item["name"])[:60],
-                    "basis": "named in Gemini grounded research"
-                             + (f" ({item['source']})"
-                                if item.get("source") else "")})
+                name = str(item["name"]).strip()[:60]
+                basis = str(item.get("basis") or "").strip()[:240]
+                source = str(item.get("source") or "").strip()[:240]
             elif isinstance(item, str) and item.strip():
-                competitors.append({
-                    "name": item.strip()[:60],
-                    "basis": "named in Gemini grounded research"})
+                name, basis, source = item.strip()[:60], "", ""
+            else:
+                continue
+            if not name or name.lower() in seen_names or \
+                    name.lower() == inp.brand.strip().lower():
+                continue
+            seen_names.add(name.lower())
+            if mode == "grounded":
+                label = "grounded research"
+                detail = basis or "direct competitor in the same market"
+                if source:
+                    detail += f" (source: {source})"
+            else:
+                label = "likely competitor, model knowledge UNVERIFIED"
+                detail = basis or ("direct competitor in the same market "
+                                   "and geography")
+            competitors.append({"name": name, "basis": detail,
+                                "label": label,
+                                **({"source": source} if source else {})})
     return {
         "pages_checked": [{"url": pg["url"], "title": pg.get("title", "")}
                           for pg in pages],
         "evidence": evidence[:32],
         "competitors": competitors,
-        "competitors_note": "Competitors are listed only when explicitly "
-                            "named in public/supplied text or grounded "
-                            "research; none are guessed.",
+        "competitors_note": "Competitors are market context only and are "
+                            "never used in the cost maths or savings. Each "
+                            "is labelled: evidenced in public/supplied "
+                            "text, grounded research, or likely competitor "
+                            "from model knowledge (UNVERIFIED).",
         "research": research or {
             "mode": "none", "provider": None, "sources": [],
             "summary": "", "identified": None, "operational": None,
@@ -1221,9 +1241,9 @@ def build_report(inp: Inputs, outside_text: str = "",
         gaps.append("Gemini research unavailable; estimates use website/"
                     "notes evidence plus workflow benchmark ranges.")
     if not extract_competitors(" ".join([inp.notes, outside_text])) and \
-            not (research.get("mode") == "grounded"
-                 and research.get("competitors")):
-        gaps.append("No competitor was evidenced publicly; none compared.")
+            not research.get("competitors"):
+        gaps.append("No competitor was returned by research; verify the "
+                    "competitive set before pitching.")
     return {
         "brand": inp.brand,
         "website": inp.website,
@@ -1325,12 +1345,15 @@ def _evidence_lines(report: dict[str, Any]) -> list[str]:
         lines.append("- No sourced evidence snippets yet.")
     lines += ["", "## Competitors"]
     if report.get("competitors"):
-        lines += [f"- {c['name']} ({c['basis']})"
-                  for c in report["competitors"]]
+        lines += [f"- {c['name']} [{c.get('label', 'competitor')}] "
+                  f"({c['basis']})" for c in report["competitors"]]
+        if report.get("competitors_note"):
+            lines.append(f"- Note: {report['competitors_note']}")
     else:
-        lines.append("- None evidenced in public/supplied text or "
-                     "grounded research, so none are named or compared. "
-                     "Guessing competitors would be invention.")
+        lines.append("- Research returned no competitors for this run; "
+                     "verify the competitive set before pitching. "
+                     "Competitors are context only, never an input to "
+                     "the cost maths.")
     return lines
 
 
@@ -1606,7 +1629,10 @@ def narrative_prompt(report: dict[str, Any]) -> str:
         "Cite sourced evidence with its citation id, like [E1], for every "
         "claim about what the business does. A claim with no citation id "
         "must be labelled inference or assumption.",
-        "Never invent numbers or competitors. Use only figures present "
+        "Never invent numbers or add competitors beyond those listed; "
+        "listed competitors are context only, keep their label (likely/"
+        "UNVERIFIED where shown), and never derive savings from them. "
+        "Use only figures present "
         "in cost_model and estimates, call them independently estimated "
         "low/base/high ranges with a 50% haircut, not company data, and "
         "say if research was unverified.",
@@ -1837,7 +1863,16 @@ def research_prompt(brand: str, website: str = "", notes: str = "") -> str:
         "booking), website (official URL or "
         "empty string), summary (2-3 sentences: what it does, where, "
         "channels, scale), evidence (list of {snippet, source} public "
-        "facts), competitors (list of {name, source}, only if evidenced), "
+        "facts), competitors (REQUIRED list of 2-5 {name, basis, source} "
+        "for an identified operational business whose market you know: "
+        "the obvious direct competitors in the same service and "
+        "geography, basis = one short phrase why they compete, source = "
+        "URL/title if grounded else 'model knowledge'. Do NOT leave it "
+        "empty just because the business's own website does not name "
+        "rivals; e.g. a Nigerian food-delivery platform's competitors "
+        "include other Nigerian food-delivery platforms. Leave empty "
+        "only if unidentified, non-operational, or you genuinely do not "
+        "know the market), "
         "scale_signals (list of strings with numbers: locations, staff, "
         "riders, reviews, orders per day if stated), estimates (object "
         "with volume_per_day, manual_minutes_per_unit, "
@@ -1854,6 +1889,26 @@ def research_prompt(brand: str, website: str = "", notes: str = "") -> str:
         "and leave estimates empty. Never invent a website URL.\n"
         f"Business name: {brand}\nWebsite supplied: {website or '(none)'}\n"
         f"Notes: {notes or '(none)'}")
+
+
+def _normalize_competitors(raw: Any) -> list[dict[str, str]]:
+    """Competitor dicts {name, basis, source}; strings accepted."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw or []:
+        if isinstance(item, dict) and item.get("name"):
+            name = str(item["name"]).strip()[:60]
+            basis = str(item.get("basis") or item.get("why") or
+                        "").strip()[:240]
+            source = str(item.get("source") or "").strip()[:240]
+        elif isinstance(item, str) and item.strip():
+            name, basis, source = item.strip()[:60], "", ""
+        else:
+            continue
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            out.append({"name": name, "basis": basis, "source": source})
+    return out[:8]
 
 
 def _parse_research(text: str, sources: list[dict[str, str]],
@@ -1882,7 +1937,7 @@ def _parse_research(text: str, sources: list[dict[str, str]],
         "website": str(data.get("website") or "").strip(),
         "summary": str(data.get("summary") or "")[:1200],
         "evidence": data.get("evidence") or [],
-        "competitors": data.get("competitors") or [],
+        "competitors": _normalize_competitors(data.get("competitors")),
         "scale_signals": data.get("scale_signals") or [],
         "estimates": data.get("estimates") or {},
         "sources": sources,
@@ -2403,12 +2458,17 @@ def render_result_html(report: dict[str, Any]) -> str:
     parts.append("<h3>Competitors</h3>")
     if report.get("competitors"):
         parts.append("<ul>" + "".join(
-            f"<li>{esc(c['name'])} <span class='src'>({esc(c['basis'])})</span></li>"
+            f"<li>{esc(c['name'])} <span class='src'>"
+            f"[{esc(c.get('label', 'competitor'))}] "
+            f"({esc(c['basis'])})</span></li>"
             for c in report["competitors"]) + "</ul>")
+        if report.get("competitors_note"):
+            parts.append(f"<p class='hint'>{esc(report['competitors_note'])}</p>")
     else:
-        parts.append("<p>None evidenced in public text or grounded research, "
-                     "so none are named. Guessing competitors would be "
-                     "invention.</p>")
+        parts.append("<p>Research returned no competitors for this run; "
+                     "verify the competitive set before pitching. "
+                     "Competitors are context only, never an input to "
+                     "the cost maths.</p>")
     parts.append("</section>")
     if report.get("optimized_workflow"):
         parts.append("<section class='card'><h2>Optimized workflow</h2><ul>"

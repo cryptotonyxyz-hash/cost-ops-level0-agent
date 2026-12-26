@@ -265,7 +265,7 @@ class Level0EvidenceTests(unittest.TestCase):
         self.assertIn("inference", report["workflow_inference"][0]["basis"])
         md = render_markdown(report)
         for needle in ("Public pages checked", "Evidence (sourced",
-                       "Competitors", "None evidenced",
+                       "Competitors", "Research returned no competitors",
                        "Workflow inference", "Estimated cost drivers", "Basis:"):
             self.assertIn(needle, md)
 
@@ -588,14 +588,45 @@ class NameFirstResearchTests(unittest.TestCase):
     def test_name_only_knowledge_research_labelled_unverified(self):
         from agent import process_request
         research = dict(GROUNDED_RESEARCH, mode="knowledge_unverified",
-                        website="", sources=[], competitors=[],
+                        website="", sources=[],
                         note="Gemini model knowledge, UNVERIFIED.")
         report = process_request({"brand": "Heyfood"},
                                  researcher=lambda *a: research)
         self.assertEqual(report["status"], "modelled")
         self.assertTrue(any("UNVERIFIED" in g
                             for g in report["evidence_gaps"]))
-        self.assertEqual(report["competitors"], [])
+        # Knowledge-mode competitors survive, labelled likely/UNVERIFIED.
+        self.assertEqual([c["name"] for c in report["competitors"]],
+                         ["Chowdeck"])
+        self.assertIn("UNVERIFIED", report["competitors"][0]["label"])
+
+    def test_chowdeck_obvious_competitors_from_knowledge(self):
+        from agent import process_request, render_result_html, research_prompt
+        research = dict(
+            GROUNDED_RESEARCH, mode="knowledge_unverified", website="",
+            sources=[], summary="Nigerian food delivery platform.",
+            competitors=[
+                {"name": "Glovo", "basis": "food delivery in Nigeria",
+                 "source": "model knowledge"},
+                {"name": "Jumia Food", "basis": "food delivery in Nigeria",
+                 "source": "model knowledge"},
+                {"name": "Chowdeck", "basis": "self", "source": ""}],
+            note="Gemini model knowledge, UNVERIFIED.")
+        report = process_request({"brand": "Chowdeck"},
+                                 researcher=lambda *a: research)
+        names = [c["name"] for c in report["competitors"]]
+        self.assertEqual(names, ["Glovo", "Jumia Food"])  # self dropped
+        self.assertTrue(all("likely competitor" in c["label"] and
+                            "UNVERIFIED" in c["label"]
+                            for c in report["competitors"]))
+        self.assertIn("never used in the cost maths",
+                      report["competitors_note"])
+        md = render_markdown(report)
+        self.assertIn("Glovo [likely competitor", md)
+        self.assertIn("Glovo", render_result_html(report))
+        prompt = research_prompt("Chowdeck")
+        self.assertIn("REQUIRED list of 2-5", prompt)
+        self.assertIn("Do NOT leave it", prompt)
 
     def test_name_only_unidentified_refused(self):
         from agent import process_request
