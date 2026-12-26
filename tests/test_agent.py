@@ -606,9 +606,13 @@ class NameFirstResearchTests(unittest.TestCase):
             GROUNDED_RESEARCH, mode="knowledge_unverified", website="",
             sources=[], summary="Nigerian food delivery platform.",
             competitors=[
-                {"name": "Glovo", "basis": "food delivery in Nigeria",
+                {"name": "Glovo",
+                 "basis": "similar multi-city scale, both deliver food "
+                          "in Lagos and Abuja for app-ordering customers",
                  "source": "model knowledge"},
-                {"name": "Jumia Food", "basis": "food delivery in Nigeria",
+                {"name": "Jumia Food",
+                 "basis": "comparable national scale, same Nigerian "
+                          "cities and restaurant-delivery customers",
                  "source": "model knowledge"},
                 {"name": "Chowdeck", "basis": "self", "source": ""}],
             note="Gemini model knowledge, UNVERIFIED.")
@@ -627,6 +631,16 @@ class NameFirstResearchTests(unittest.TestCase):
         prompt = research_prompt("Chowdeck")
         self.assertIn("REQUIRED list of 2-5", prompt)
         self.assertIn("Do NOT leave it", prompt)
+        # Similar scale + same areas + same customer/job, basis states it.
+        self.assertIn("similar scale", prompt)
+        self.assertIn("same geography/areas served", prompt)
+        self.assertIn("same customer and job-to-be-done", prompt)
+        self.assertIn("Basis MUST state the scale match and the area "
+                      "match", prompt)
+        self.assertIn("Exclude global giants and tiny local players",
+                      prompt)
+        self.assertIn("similar scale", report["competitors_note"])
+        self.assertIn("scale", report["competitors"][0]["basis"])
 
     def test_name_only_unidentified_refused(self):
         from agent import process_request

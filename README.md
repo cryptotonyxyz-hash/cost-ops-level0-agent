@@ -12,7 +12,7 @@ This is the Level 0 method an operations specialist uses before asking a busines
 - Estimates are ranges, not fake precision. Every driver shows low/base/high, its basis (grounded research, public scale signal, workflow benchmark, or manual override) and its rationale.
 - Low/base/high are stress scenarios: all drivers move together, so the saving range is wide on purpose.
 - A 50 percent haircut is applied to gross saving in every scenario before any headline number.
-- Gemini research without grounded sources is labelled UNVERIFIED everywhere it matters. Obvious competitors are researched and labelled likely/UNVERIFIED when they come from model knowledge; they are market context only and never feed the cost maths or savings.
+- Gemini research without grounded sources is labelled UNVERIFIED everywhere it matters. Competitors are matched on similar scale, same areas served and same customer/job, with the basis stating the scale and area match; global giants and tiny local players are excluded unless directly competing for the same customers in the same areas. They are labelled likely/UNVERIFIED when they come from model knowledge; they are market context only and never feed the cost maths or savings.
 - A portfolio or unidentified business is refused. The agent estimates drivers only after evidencing an operational business; it does not invent a business to cost.
 - Qualification questions tell you exactly which estimates to verify first.
 - Nothing is sent anywhere. No customer message, no email, no spend.
