@@ -932,3 +932,115 @@ class ConsistencyGuardTests(unittest.TestCase):
                                               "rationale": "salon"}}})
         self.assertEqual(estimates["unit"], "article")
         self.assertEqual(estimates["drivers"]["volume_per_day"]["base"], 60)
+
+
+class OutsideInTriangulationTests(unittest.TestCase):
+    RESEARCH = {
+        "mode": "knowledge_unverified", "identified": True,
+        "operational": True, "workflow_type": "food", "unit": "order",
+        "website": "https://heyfood.example",
+        "summary": "Food delivery, 500 orders per day, 3 locations.",
+        "evidence": [], "sources": [], "note": "UNVERIFIED",
+        "scale_signals": [{"signal": "app downloads", "value": "100k+",
+                           "source": "model knowledge"}],
+        "pricing": {"basket_range": [3000, 5000, 8000],
+                    "take_rate_percent_range": [10, 15, 20],
+                    "basis": "Menu basket x commission", "source": "model knowledge"},
+        "headcount_signals": {"employees_range": [50, 120, 300],
+                              "support_ops_hiring": True,
+                              "open_roles": [{"title": "Customer Support Officer",
+                                              "count": 2, "source": "model knowledge"}]},
+        "process_observation": {"support_channels": ["WhatsApp", "email"],
+                                "visible_steps": ["order", "pay", "track"],
+                                "refund_policy": "Refund within 48 hours"},
+        "review_signals": {"rating_out_of_5": 3.8, "review_count": 1200,
+                           "complaint_themes": ["delay", "refund"],
+                           "failure_signal": "Delays dominate reviews"},
+        "competitors": [{"name": "Chowdeck", "basis": "similar scale, same Lagos areas",
+                         "source": "model knowledge",
+                         "website": "https://chowdeck.example"}],
+        "estimates": {},
+    }
+    TARGET = ("Food restaurant menu order now delivery rider checkout "
+              "track your order. WhatsApp us, call us, email support. "
+              "Refund policy: refunds within 48 hours. Delivery fee ₦800. "
+              "Meals from ₦3,500. 4.1 out of 5, 2,400 reviews. "
+              "Complaints: delayed delivery, no rider, refund not paid. "
+              "We are hiring Customer Support Officer and Operations "
+              "Associate. 120 employees, 3 locations, 500 orders per day.")
+
+    def test_signals_revenue_cap_and_competitor_fetch_compare(self):
+        from agent import process_request, render_markdown, render_result_html
+        fetched = []
+        def fake_fetch(url):
+            fetched.append(url)
+            if "chowdeck" in url:
+                return ("Food order now checkout pay online track your order "
+                        "live chat help centre FAQ refund policy")
+            return self.TARGET
+        report = process_request({"brand": "Heyfood"}, fetcher=fake_fetch,
+                                 researcher=lambda *a: dict(self.RESEARCH))
+        self.assertEqual(fetched, ["https://heyfood.example",
+                                   "https://chowdeck.example"])
+        sig = report["outside_in_signals"]
+        self.assertIn("UNVERIFIED", sig["pricing"]["label"])
+        self.assertTrue(sig["scale"]["signals"])
+        self.assertIn("WhatsApp", sig["process"]["fetched"]["support_channels"])
+        self.assertTrue(sig["process"]["fetched"]["refund_policy"])
+        self.assertTrue(sig["headcount"]["fetched"]["support_ops_hiring"])
+        self.assertIn("delay", sig["reviews"]["fetched"]["complaint_themes"])
+        # basket 5000 x take 15% = 750 revenue cap, deterministic
+        self.assertEqual(report["revenue_sanity"]["revenue_per_unit_range"],
+                         [300.0, 750.0, 1600.0])
+        self.assertIn(report["revenue_sanity"]["status"],
+                      ("ok", "tight", "warning", "critical"))
+        comp = report["competitor_compare"]
+        self.assertEqual(comp["status"], "fetched")
+        self.assertTrue(comp["differences"])
+        drivers = report["estimates"]["drivers"]
+        self.assertIn("Scale signals", drivers["volume_per_day"]["rationale"])
+        self.assertIn("Process observation",
+                      drivers["manual_minutes_per_unit"]["rationale"])
+        self.assertIn("Review mining", drivers["failure_rate"]["rationale"])
+        self.assertIn("Headcount signal", drivers["wage_per_hour"]["rationale"])
+        md, page = render_markdown(report), render_result_html(report)
+        for needle in ("Outside-in triangulation", "Revenue sanity cap",
+                       "Competitor workflow compare", "Review mining"):
+            self.assertIn(needle, md)
+            self.assertIn(needle, page)
+        json.dumps(report)
+
+    def test_revenue_cap_critical_warns_without_changing_maths(self):
+        import agent
+        research = dict(self.RESEARCH, website="",
+                        pricing={"revenue_per_unit_range": [10, 20, 30],
+                                 "basis": "tiny fee", "source": "model knowledge"},
+                        competitors=[])
+        report = agent.process_request(
+            {"brand": "Heyfood", "notes": self.TARGET},
+            researcher=lambda *a: research)
+        self.assertEqual(report["revenue_sanity"]["status"], "critical")
+        self.assertTrue(any("Revenue sanity" in g
+                            for g in report["evidence_gaps"]))
+        self.assertGreater(report["cost_model"]["current_total_per_unit"], 30)
+
+    def test_research_prompt_and_parse_structured_signals(self):
+        import agent
+        prompt = agent.research_prompt("Chowdeck")
+        for needle in ("pricing", "revenue_per_unit_range", "take_rate",
+                       "headcount_signals", "process_observation",
+                       "review_signals", "website (official URL"):
+            self.assertIn(needle, prompt)
+        parsed = agent._parse_research(json.dumps({
+            "identified": True, "operational": True, "workflow_type": "food",
+            "pricing": {"revenue_per_unit_range": [100, 200, 300]},
+            "headcount_signals": {"support_ops_hiring": True},
+            "process_observation": {"support_channels": ["WhatsApp"]},
+            "review_signals": {"complaint_themes": ["delay"]},
+            "competitors": [{"name": "Glovo", "website": "https://glovo.example"}],
+        }), [], grounded=False)
+        self.assertEqual(parsed["pricing"]["revenue_per_unit_range"],
+                         [100, 200, 300])
+        self.assertTrue(parsed["headcount_signals"]["support_ops_hiring"])
+        self.assertEqual(parsed["competitors"][0]["website"],
+                         "https://glovo.example")

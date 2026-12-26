@@ -662,6 +662,372 @@ def _clean_unit(value: Any) -> str:
     return unit[:40] if unit and len(unit.split()) <= 3 else ""
 
 
+
+# ---------------------------------------------------------------------------
+# Outside-in triangulation signals (1 scale, 2 pricing, 3 headcount,
+# 4 process observation, 6 competitor compare, plus review mining).
+# Deterministic extractors read fetched public text; Gemini research may
+# add structured signals. Every signal carries a source label: fetched
+# public page, grounded research, or model knowledge UNVERIFIED. Signals
+# inform estimate rationale and sanity checks; they never become
+# company data and never alter the deterministic maths directly.
+# ---------------------------------------------------------------------------
+
+_MONEY_RE = re.compile(
+    r"(?:₦|NGN|N(?=\d)|\$)\s?(\d[\d,]*(?:\.\d+)?)\s*(k|m|million|billion)?",
+    re.I)
+_CHANNEL_PATTERNS = {
+    "WhatsApp": r"whatsapp", "email": r"\bemail\b|@[\w.]+\.[a-z]{2,}",
+    "phone": r"call us|phone|hotline|\+234|\b0[789]\d{9}\b",
+    "live chat": r"live chat|chat with us|chat support",
+    "help centre/FAQ": r"help cent(?:re|er)|\bfaq\b|support cent",
+    "web form": r"google form|forms\.gle|contact form|request form",
+    "in-app support": r"in[- ]app (?:support|chat|help)",
+    "social DM": r"instagram|twitter|facebook messenger|\bdm us\b",
+}
+_STEP_PATTERNS = {
+    "sign up / register": r"sign up|register|create (?:an )?account",
+    "browse / search": r"browse|search (?:for|products|vendors)",
+    "order / book / apply": r"order now|place (?:an )?order|book now|apply now|request a quote",
+    "pay / checkout": r"checkout|pay (?:online|now|with)|add to cart",
+    "confirm": r"confirmation|confirm(?:ed)? (?:your|the) (?:order|booking)",
+    "track": r"track (?:your|the)|order tracking|live tracking",
+    "delivery / fulfilment": r"delivery|dispatch|rider|fulfil",
+    "refund / returns": r"refund|return policy|money[- ]back",
+    "support / complaint": r"complaint|support ticket|contact support",
+}
+_COMPLAINT_PATTERNS = {
+    "delay": r"\bdelay(?:ed|s)?\b|late delivery|took (?:too )?long",
+    "refund": r"refund (?:not|never|delay|issue|problem)|no refund",
+    "no rider/driver": r"no rider|no driver|rider (?:cancel|never)",
+    "cancellation": r"cancel(?:led|lation) (?:my|the|order)",
+    "wrong/missing item": r"wrong (?:item|order)|missing item|incomplete order",
+    "poor support": r"no response|unresponsive|poor (?:customer )?support|ignored",
+    "failed transaction": r"failed transaction|debited|charged twice",
+}
+
+
+def _money_amounts(text: str) -> list[float]:
+    out = []
+    for num, suffix in _MONEY_RE.findall(text or ""):
+        try:
+            value = float(num.replace(",", ""))
+        except ValueError:
+            continue
+        mult = {"k": 1_000, "m": 1_000_000, "million": 1_000_000,
+                "billion": 1_000_000_000}.get((suffix or "").lower(), 1)
+        value *= mult
+        if 10 <= value <= 100_000_000:
+            out.append(value)
+    return sorted(out)
+
+
+def _snippet_for(pattern: str, text: str) -> str:
+    m = re.search(pattern, text or "", flags=re.I)
+    if not m:
+        return ""
+    start = max(0, m.start() - 60)
+    return re.sub(r"\s+", " ", text[start:m.end() + 120]).strip()[:220]
+
+
+def process_observation(text: str) -> dict[str, Any]:
+    """4: support channels, visible steps, refund policy from public text."""
+    lowered = (text or "").lower()
+    channels = [name for name, pat in _CHANNEL_PATTERNS.items()
+                if re.search(pat, lowered)]
+    steps = [name for name, pat in _STEP_PATTERNS.items()
+             if re.search(pat, lowered)]
+    return {
+        "support_channels": channels,
+        "channel_count": len(channels),
+        "visible_steps": steps,
+        "visible_step_count": len(steps),
+        "refund_policy": _snippet_for(
+            r"refund|return policy|money[- ]back", text),
+        "response_time_signal": _snippet_for(
+            r"respond(?:s|ed)? within|response time|reply within|"
+            r"support hours|opening hours", text),
+        "manual_channel_risk": (
+            "WhatsApp/phone/form channels imply manual handling per unit"
+            if {"WhatsApp", "phone", "web form"} & set(channels) else
+            "No manual channel evidenced in fetched text"),
+    }
+
+
+def pricing_signals(text: str) -> dict[str, Any]:
+    """2: visible prices/fees and any stated commission/take rate."""
+    amounts = _money_amounts(text)
+    take = re.search(
+        r"(\d+(?:\.\d+)?)\s*%\s*(?:commission|take rate|service fee|"
+        r"platform fee)", (text or "").lower())
+    fee = re.search(
+        r"delivery fee[^.]{0,60}?(?:₦|NGN|\$)\s?(\d[\d,]*)",
+        text or "", flags=re.I)
+    result: dict[str, Any] = {
+        "visible_price_count": len(amounts),
+        "visible_price_range": ([amounts[0], amounts[len(amounts) // 2],
+                                 amounts[-1]] if amounts else []),
+        "take_rate_percent": float(take.group(1)) if take else None,
+        "delivery_fee": (float(fee.group(1).replace(",", ""))
+                         if fee else None),
+        "note": "Visible prices are basket/menu signals, not company "
+                "revenue per unit, unless a fee/take rate is stated.",
+    }
+    return result
+
+
+def headcount_signals(text: str) -> dict[str, Any]:
+    """3: employees, open roles and salary clues in public text."""
+    lowered = (text or "").lower()
+    emp = re.search(r"(\d[\d,]*)\+?\s*(?:employees|staff|team members)",
+                    lowered)
+    roles = re.findall(
+        r"(customer (?:support|success|experience)|operations|dispatch|"
+        r"rider|sales|marketing|engineering|product|finance|hr|"
+        r"recruit(?:er|ment))[^.\n]{0,40}?(?:officer|associate|"
+        r"executive|manager|lead|specialist|representative|agent)",
+        lowered)
+    salary = _snippet_for(r"salary|₦\s?\d[\d,]*\s*(?:per month|/month|monthly)",
+                          text)
+    return {
+        "employees": float(emp.group(1).replace(",", "")) if emp else None,
+        "hiring_signal": bool(re.search(
+            r"we(?:'re| are) hiring|open (?:roles|positions)|join (?:our|the) team|"
+            r"careers|vacanc", lowered)),
+        "open_role_mentions": sorted(set(roles))[:10],
+        "support_ops_hiring": any(
+            any(k in r for k in ("support", "operations", "dispatch"))
+            for r in roles),
+        "salary_signal": salary,
+    }
+
+
+def review_signals(text: str) -> dict[str, Any]:
+    """Review mining: rating/count and complaint themes = failure signal."""
+    lowered = (text or "").lower()
+    rating = re.search(r"(\d(?:\.\d)?)\s*(?:/|out of)\s*5", lowered)
+    count = re.search(r"(\d[\d,]*)\s*(?:reviews|ratings)", lowered)
+    downloads = re.search(
+        r"(\d[\d,]*(?:\.\d+)?)\s*([km])?\+?\s*(?:downloads|installs)",
+        lowered)
+    themes = {name: len(re.findall(pat, lowered))
+              for name, pat in _COMPLAINT_PATTERNS.items()}
+    themes = {k: v for k, v in themes.items() if v}
+    return {
+        "rating_out_of_5": float(rating.group(1)) if rating else None,
+        "review_count": (float(count.group(1).replace(",", ""))
+                         if count else None),
+        "app_downloads_text": downloads.group(0) if downloads else "",
+        "complaint_themes": themes,
+        "failure_signal": (
+            "Complaint themes in public text: " + ", ".join(
+                f"{k} x{v}" for k, v in sorted(
+                    themes.items(), key=lambda kv: -kv[1]))
+            if themes else
+            "No complaint themes found in fetched text; failure rate "
+            "rests on research/benchmark only"),
+    }
+
+
+def _label_for_mode(mode: str) -> str:
+    return ("grounded research" if mode == "grounded" else
+            "model knowledge, UNVERIFIED" if mode == "knowledge_unverified"
+            else "no research")
+
+
+def _as_signal_list(raw: Any) -> list[dict[str, str]]:
+    out = []
+    for item in raw or []:
+        if isinstance(item, dict):
+            text = str(item.get("signal") or item.get("text") or
+                       item.get("name") or "").strip()
+            if item.get("value") not in (None, ""):
+                text = f"{text}: {item['value']}".strip(": ")
+            source = str(item.get("source") or "").strip()
+        else:
+            text, source = str(item).strip(), ""
+        if text:
+            out.append({"signal": text[:240], "source": source[:240]})
+    return out[:12]
+
+
+def outside_in_signals(text: str, research: dict[str, Any] | None,
+                       fetched: bool) -> dict[str, Any]:
+    """Merge deterministic fetched signals with structured research."""
+    research = research or {}
+    mode = str(research.get("mode") or "none")
+    label = _label_for_mode(mode)
+    fetched_label = ("fetched public pages" if fetched else
+                     "supplied notes / research text only")
+    scale = _scale_signals(" ".join(
+        [text, str(research.get("summary", ""))]))
+    pricing_r = research.get("pricing") if isinstance(
+        research.get("pricing"), dict) else {}
+    head_r = research.get("headcount_signals") if isinstance(
+        research.get("headcount_signals"), dict) else {}
+    process_r = research.get("process_observation") if isinstance(
+        research.get("process_observation"), dict) else {}
+    review_r = research.get("review_signals") if isinstance(
+        research.get("review_signals"), dict) else {}
+    process_f = process_observation(text)
+    return {
+        "scale": {
+            "label": fetched_label + " + " + label,
+            "signals": _as_signal_list(research.get("scale_signals")),
+            "detected": scale,
+            "note": "Scale proxies size the volume range; they are not "
+                    "reported volume.",
+        },
+        "pricing": {
+            "label": label,
+            "fetched": pricing_signals(text),
+            "research": pricing_r,
+            "note": "Revenue per unit must cap believable cost per unit; "
+                    "see revenue_sanity.",
+        },
+        "headcount": {
+            "label": fetched_label + " + " + label,
+            "fetched": headcount_signals(text),
+            "research": head_r,
+            "note": "Open support/ops roles signal both scale and "
+                    "manual-handling pain; salary clues size wage.",
+        },
+        "process": {
+            "label": fetched_label + " + " + label,
+            "fetched": process_f,
+            "research": process_r,
+            "note": "Visible steps/channels size manual minutes; a "
+                    "refund policy sizes failure handling.",
+        },
+        "reviews": {
+            "label": fetched_label + " + " + label,
+            "fetched": review_signals(text),
+            "research": review_r,
+            "note": "Complaint themes are a failure-rate signal, not a "
+                    "measured failure rate.",
+        },
+    }
+
+
+def revenue_sanity(signals: dict[str, Any], model: dict[str, Any],
+                   unit: str, currency: str) -> dict[str, Any]:
+    """2: deterministic cap check. Warns, never rewrites the maths."""
+    pricing = (signals.get("pricing") or {}).get("research") or {}
+    rng = _valid_range(pricing.get("revenue_per_unit_range"),
+                       "cost_per_failure")
+    take = pricing.get("take_rate_percent_range") or pricing.get(
+        "take_rate_percent")
+    basket = _valid_range(pricing.get("basket_range"), "cost_per_failure")
+    basis = str(pricing.get("basis") or "")
+    if rng is None and basket and take:
+        try:
+            if isinstance(take, (list, tuple)):
+                t_low, t_base, t_high = (float(take[0]), float(take[1]),
+                                         float(take[2]))
+            else:
+                t_low = t_base = t_high = float(take)
+            rng = (basket[0] * t_low / 100, basket[1] * t_base / 100,
+                   basket[2] * t_high / 100)
+            basis = (basis + " Revenue derived deterministically as "
+                     "basket x take rate.").strip()
+        except (TypeError, ValueError, IndexError):
+            rng = None
+    if not rng or rng[1] <= 0:
+        return {"status": "unknown", "revenue_per_unit_range": [],
+                "cost_to_revenue_ratio_base": None,
+                "warning": "No revenue-per-unit or basket x take-rate "
+                           "signal was evidenced, so no revenue cap "
+                           "check was possible. Verify pricing before "
+                           "quoting cost per " + unit + ".",
+                "basis": basis, "label": (signals.get("pricing") or {}).get(
+                    "label", "")}
+    cost_base = float(model["current_total_per_unit"])
+    ratio = cost_base / rng[1]
+    if cost_base > rng[2]:
+        status = "critical"
+        warning = (f"Modelled current cost {money(cost_base, currency)} per "
+                   f"{unit} exceeds even the high revenue estimate "
+                   f"{money(rng[2], currency)} per {unit}. Either drivers "
+                   "are overstated, revenue is understated, or the unit "
+                   "is subsidised. Do not quote until reconciled.")
+    elif cost_base > rng[1]:
+        status = "warning"
+        warning = (f"Modelled current cost {money(cost_base, currency)} per "
+                   f"{unit} exceeds base revenue estimate "
+                   f"{money(rng[1], currency)} per {unit} "
+                   f"({ratio:.0%} of revenue). Possible subsidy or "
+                   "overstated drivers; verify before quoting.")
+    elif ratio > 0.6:
+        status = "tight"
+        warning = (f"Modelled handling+failure cost is {ratio:.0%} of "
+                   f"base revenue per {unit}; plausible only if other "
+                   "costs are small. Verify.")
+    else:
+        status = "ok"
+        warning = (f"Modelled cost is {ratio:.0%} of base revenue per "
+                   f"{unit}, inside the revenue cap.")
+    return {"status": status,
+            "revenue_per_unit_range": [rng[0], rng[1], rng[2]],
+            "cost_to_revenue_ratio_base": round(ratio, 4),
+            "warning": warning, "basis": basis,
+            "label": (signals.get("pricing") or {}).get("label", "")}
+
+
+def competitor_compare(target_text: str,
+                       competitor: dict[str, Any] | None,
+                       competitor_pages: list[dict[str, Any]] | None,
+                       fetch_error: str = "") -> dict[str, Any]:
+    """6: fetched competitor workflow vs target; research-only if no fetch."""
+    if not competitor:
+        return {"status": "none", "competitor": None,
+                "note": "No competitor returned, so no workflow compare."}
+    base = {"competitor": competitor.get("name"),
+            "competitor_website": competitor.get("website", ""),
+            "label": competitor.get("label", "")}
+    if not competitor_pages:
+        return {**base, "status": "research_only",
+                "note": ("Competitor named by research but its site was "
+                         "not fetched"
+                         + (f" ({fetch_error})" if fetch_error else
+                            " (no website URL from research)")
+                         + "; compare is research context only, not "
+                           "observed workflow.")}
+    comp_text = "\n".join(pg.get("text", "") for pg in competitor_pages)
+    target_p, comp_p = process_observation(target_text), \
+        process_observation(comp_text)
+    target_price, comp_price = pricing_signals(target_text), \
+        pricing_signals(comp_text)
+    diffs = []
+    if comp_p["channel_count"] != target_p["channel_count"]:
+        diffs.append(
+            f"Support channels: target {target_p['channel_count']} "
+            f"({', '.join(target_p['support_channels']) or 'none seen'}) vs "
+            f"{competitor.get('name')} {comp_p['channel_count']} "
+            f"({', '.join(comp_p['support_channels']) or 'none seen'}).")
+    if comp_p["visible_step_count"] != target_p["visible_step_count"]:
+        diffs.append(
+            f"Visible workflow steps: target "
+            f"{target_p['visible_step_count']} vs competitor "
+            f"{comp_p['visible_step_count']} "
+            f"({', '.join(comp_p['visible_steps'])}). More visible steps "
+            "usually means more handling minutes, confirm live.")
+    if bool(comp_p["refund_policy"]) != bool(target_p["refund_policy"]):
+        diffs.append(
+            "Refund policy visible on "
+            + ("competitor site only." if comp_p["refund_policy"]
+               else "target site only."))
+    return {**base, "status": "fetched",
+            "pages_checked": [pg["url"] for pg in competitor_pages],
+            "target_process": target_p, "competitor_process": comp_p,
+            "target_pricing": target_price,
+            "competitor_pricing": comp_price,
+            "differences": diffs or [
+                "No channel/step/refund difference observed on fetched "
+                "pages; do not claim a workflow gap from this alone."],
+            "note": "Observed from fetched public pages only; steps are "
+                    "visible surface, not internal process."}
+
+
 # ---------------------------------------------------------------------------
 # Independent estimation: ranges with rationale, never company data
 # ---------------------------------------------------------------------------
@@ -900,6 +1266,43 @@ def estimate_drivers(inp: Inputs, workflow: str, text: str,
             value = float(getattr(inp, name))
             low = base = high = value
             basis = "manual override supplied by the user"
+        # Rationale must cite the triangulation signal behind the driver.
+        proc = process_observation(text)
+        rev = review_signals(text)
+        head = headcount_signals(text)
+        cite = {
+            "volume_per_day": (
+                "Scale signals: " + (", ".join(
+                    f"{k}={v:g}" for k, v in signals.items()
+                    if isinstance(v, (int, float))) or
+                    "none detected in fetched/research text") + "."),
+            "manual_minutes_per_unit": (
+                f"Process observation: {proc['visible_step_count']} visible "
+                f"steps ({', '.join(proc['visible_steps']) or 'none seen'}), "
+                f"channels {', '.join(proc['support_channels']) or 'none seen'}. "
+                + proc["manual_channel_risk"] + "."),
+            "target_minutes_per_unit": (
+                "Target assumes the visible steps above collapse into one "
+                "queue with an exception desk; competitor compare (when "
+                "fetched) is the outside proof this is achievable."),
+            "wage_per_hour": (
+                "Headcount signal: employees="
+                + (f"{head['employees']:g}" if head["employees"] else "unknown")
+                + f", hiring={head['hiring_signal']}, support/ops hiring="
+                + f"{head['support_ops_hiring']}"
+                + (f", salary clue: {head['salary_signal']}"
+                   if head["salary_signal"] else
+                   ", no salary clue in fetched text") + "."),
+            "failure_rate": "Review mining: " + rev["failure_signal"] + ".",
+            "cost_per_failure": (
+                "Refund/failure handling: "
+                + (proc["refund_policy"] or
+                   "no refund policy found in fetched text")
+                + ". Pricing signals cap believable failure cost; see "
+                  "revenue sanity check."),
+        }[name]
+        if cite not in rationale:
+            rationale = (rationale + " " + cite)[:700]
         ranges[name] = (low, base, high)
         estimates[name] = {
             "low": low, "base": base, "high": high,
@@ -1033,9 +1436,14 @@ def _level0_fields(inp: Inputs, pages: list[dict[str, Any]],
                 label = "likely competitor, model knowledge UNVERIFIED"
                 detail = basis or ("direct competitor in the same market "
                                    "and geography")
+            website_c = str(item.get("website") or "").strip() \
+                if isinstance(item, dict) else ""
             competitors.append({"name": name, "basis": detail,
                                 "label": label,
-                                **({"source": source} if source else {})})
+                                **({"source": source} if source else {}),
+                                **({"website": website_c}
+                                   if website_c.startswith(
+                                       ("http://", "https://")) else {})})
     return {
         "pages_checked": [{"url": pg["url"], "title": pg.get("title", "")}
                           for pg in pages],
@@ -1097,6 +1505,14 @@ def _refusal_report(inp: Inputs, classification: dict[str, Any],
         "inputs": asdict(inp),
         "evidence_signals": detect_signals(
             " ".join([inp.brand, inp.website, inp.notes, outside_text])),
+        "outside_in_signals": outside_in_signals(
+            " ".join([inp.notes, outside_text]), research, bool(pages)),
+        "revenue_sanity": {"status": "unknown",
+                           "warning": "No cost model, so no revenue cap "
+                                      "check was run."},
+        "competitor_compare": {"status": "none", "competitor": None,
+                               "note": "No model; competitor compare "
+                                       "not run."},
         **_level0_fields(inp, pages or [], outside_text, research),
         "workflow_inference": [],
         "current_workflow": [],
@@ -1122,7 +1538,9 @@ def build_report(inp: Inputs, outside_text: str = "",
                  website_fetched: bool = False, fetch_error: str = "",
                  require_explicit_inputs: bool = False,
                  pages: list[dict[str, Any]] | None = None,
-                 research: dict[str, Any] | None = None) -> dict[str, Any]:
+                 research: dict[str, Any] | None = None,
+                 competitor_pages: list[dict[str, Any]] | None = None,
+                 competitor_fetch_error: str = "") -> dict[str, Any]:
     """Name-first teardown: research/classify, estimate ranges, then maths.
 
     require_explicit_inputs is accepted for backwards compatibility and
@@ -1222,6 +1640,9 @@ def build_report(inp: Inputs, outside_text: str = "",
         for label in ("low", "base", "high")}
     model["scenarios"] = {**scenarios, "base": dict(scenarios["base"])}
     signals = detect_signals(combined)
+    outside_signals = outside_in_signals(combined, research, bool(pages))
+    revenue_check = revenue_sanity(outside_signals, model, base_inp.unit,
+                                   base_inp.currency)
     drivers = estimates["drivers"]
     def _driver_line(name: str, fmt: str = "{:g}") -> str:
         d = drivers[name]
@@ -1247,6 +1668,15 @@ def build_report(inp: Inputs, outside_text: str = "",
             not research.get("competitors"):
         gaps.append("No competitor was returned by research; verify the "
                     "competitive set before pitching.")
+    if revenue_check["status"] in ("warning", "critical", "unknown"):
+        gaps.append("Revenue sanity: " + revenue_check["warning"])
+    level0 = _level0_fields(inp, pages, outside_text, research)
+    comp_compare = competitor_compare(
+        combined, (level0["competitors"] or [None])[0],
+        competitor_pages, competitor_fetch_error)
+    if comp_compare["status"] == "research_only":
+        gaps.append("Competitor workflow compare is research-only: "
+                    + comp_compare["note"])
     return {
         "brand": inp.brand,
         "website": inp.website,
@@ -1266,7 +1696,10 @@ def build_report(inp: Inputs, outside_text: str = "",
                                if f in inp.supplied_fields],
         "estimates": estimates,
         "evidence_signals": signals,
-        **_level0_fields(inp, pages, outside_text, research),
+        "outside_in_signals": outside_signals,
+        "revenue_sanity": revenue_check,
+        "competitor_compare": comp_compare,
+        **level0,
         "workflow_inference": [
             {"stage": stage,
              "basis": "inference from workflow type + public/research "
@@ -1360,6 +1793,51 @@ def _evidence_lines(report: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _signal_lines(report: dict[str, Any]) -> list[str]:
+    sig = report.get("outside_in_signals") or {}
+    if not sig:
+        return []
+    lines = ["", "## Outside-in triangulation signals",
+             "Proxies only, each labelled. None of this is company data."]
+    scale = sig.get("scale") or {}
+    lines.append(f"- 1 Scale [{scale.get('label', '')}]: "
+                 + ("; ".join(x["signal"] for x in scale.get("signals") or [])
+                    or "no scale signal returned")
+                 + f". Detected: {scale.get('detected') or 'none'}.")
+    pricing = sig.get("pricing") or {}
+    lines.append(f"- 2 Pricing/take rate [{pricing.get('label', '')}]: "
+                 f"fetched {pricing.get('fetched')}; "
+                 f"research {pricing.get('research') or 'none returned'}.")
+    rev = report.get("revenue_sanity") or {}
+    if rev:
+        lines.append(f"- Revenue sanity cap [{rev.get('status')}]: "
+                     f"{rev.get('warning', '')}")
+    head = sig.get("headcount") or {}
+    lines.append(f"- 3 Headcount/hiring [{head.get('label', '')}]: "
+                 f"fetched {head.get('fetched')}; "
+                 f"research {head.get('research') or 'none returned'}.")
+    proc = sig.get("process") or {}
+    pf = proc.get("fetched") or {}
+    lines.append(f"- 4 Process observation [{proc.get('label', '')}]: "
+                 f"channels {pf.get('support_channels')}, visible steps "
+                 f"{pf.get('visible_steps')}, refund policy: "
+                 f"{pf.get('refund_policy') or 'not found in fetched text'}. "
+                 f"Research: {proc.get('research') or 'none returned'}.")
+    revs = sig.get("reviews") or {}
+    lines.append(f"- Review mining [{revs.get('label', '')}]: "
+                 f"fetched {revs.get('fetched')}; "
+                 f"research {revs.get('research') or 'none returned'}.")
+    comp = report.get("competitor_compare") or {}
+    if comp:
+        lines.append(f"- 6 Competitor workflow compare "
+                     f"[{comp.get('status')}]: {comp.get('competitor') or 'none'}"
+                     + (f" ({comp.get('competitor_website')})"
+                        if comp.get("competitor_website") else "")
+                     + ". " + " ".join(comp.get("differences") or [])
+                     + " " + str(comp.get("note", "")))
+    return lines
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     inp = Inputs(**report["inputs"])
     if not report.get("cost_model"):
@@ -1444,6 +1922,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{m['pilot_break_even_units']:,.0f} {inp.unit}s "
             f"({m['pilot_break_even_days']:.1f} days at modelled volume) on conservative saving."
         )
+    lines.extend(_signal_lines(report))
     add("")
     add("## Evidence signals from outside data")
     if report["evidence_signals"]:
@@ -1620,6 +2099,9 @@ def narrative_prompt(report: dict[str, Any]) -> str:
         "likely_cost_leaks": report.get("likely_cost_leaks"),
         "assumptions": report.get("assumptions"),
         "estimates": report.get("estimates"),
+        "outside_in_signals": report.get("outside_in_signals"),
+        "revenue_sanity": report.get("revenue_sanity"),
+        "competitor_compare": report.get("competitor_compare"),
         "research": {k: (report.get("research") or {}).get(k)
                      for k in ("mode", "summary", "sources", "note")},
         "evidence_gaps": report.get("evidence_gaps"),
@@ -1866,7 +2348,8 @@ def research_prompt(brand: str, website: str = "", notes: str = "") -> str:
         "booking), website (official URL or "
         "empty string), summary (2-3 sentences: what it does, where, "
         "channels, scale), evidence (list of {snippet, source} public "
-        "facts), competitors (REQUIRED list of 2-5 {name, basis, source} "
+        "facts), competitors (REQUIRED list of 2-5 {name, basis, source, "
+        "website (official URL or empty, never invented)} "
         "for an identified operational business whose market you know. "
         "Each competitor must match on ALL of: similar scale (same "
         "league: locations, volume, staff or audience size within "
@@ -1884,8 +2367,23 @@ def research_prompt(brand: str, website: str = "", notes: str = "") -> str:
         "food-delivery platforms of comparable scale in the same "
         "Nigerian cities. Leave empty only if unidentified, "
         "non-operational, or you genuinely do not know the market), "
-        "scale_signals (list of strings with numbers: locations, staff, "
-        "riders, reviews, orders per day if stated), estimates (object "
+        "scale_signals (list of {signal, value, source}: locations, "
+        "cities, staff, riders, app downloads, followers, customers, "
+        "orders per day if stated; only numbers you actually found or "
+        "label source 'model knowledge'), "
+        "pricing ({revenue_per_unit_range:[low,base,high] = company "
+        "revenue per unit from fees/commission/take rate, NOT basket "
+        "value, basket_range:[low,base,high], take_rate_percent_range:"
+        "[low,base,high], visible_prices:[{item,amount,source}], basis, "
+        "source}; leave ranges empty rather than invent), "
+        "headcount_signals ({employees_range:[low,base,high], "
+        "open_roles:[{title,count,source}], support_ops_hiring (bool), "
+        "salary_signals:[{signal,source}], basis, source}), "
+        "process_observation ({support_channels:[], visible_steps:[], "
+        "refund_policy, response_time_signal, source}), "
+        "review_signals ({rating_out_of_5, review_count, "
+        "complaint_themes:[], failure_signal, source}), "
+        "estimates (object "
         "with volume_per_day, manual_minutes_per_unit, "
         "target_minutes_per_unit, wage_per_hour, failure_rate (0 to 1), "
         "cost_per_failure; each {range:[low,base,high], rationale}). "
@@ -1912,13 +2410,16 @@ def _normalize_competitors(raw: Any) -> list[dict[str, str]]:
             basis = str(item.get("basis") or item.get("why") or
                         "").strip()[:240]
             source = str(item.get("source") or "").strip()[:240]
+            website_c = str(item.get("website") or "").strip()[:240]
         elif isinstance(item, str) and item.strip():
-            name, basis, source = item.strip()[:60], "", ""
+            name, basis, source, website_c = item.strip()[:60], "", "", ""
         else:
             continue
         if name and name.lower() not in seen:
             seen.add(name.lower())
-            out.append({"name": name, "basis": basis, "source": source})
+            out.append({"name": name, "basis": basis, "source": source,
+                        **({"website": website_c} if website_c.startswith(
+                            ("http://", "https://")) else {})})
     return out[:8]
 
 
@@ -1950,6 +2451,14 @@ def _parse_research(text: str, sources: list[dict[str, str]],
         "evidence": data.get("evidence") or [],
         "competitors": _normalize_competitors(data.get("competitors")),
         "scale_signals": data.get("scale_signals") or [],
+        "pricing": data.get("pricing") if isinstance(
+            data.get("pricing"), dict) else {},
+        "headcount_signals": data.get("headcount_signals") if isinstance(
+            data.get("headcount_signals"), dict) else {},
+        "process_observation": data.get("process_observation") if isinstance(
+            data.get("process_observation"), dict) else {},
+        "review_signals": data.get("review_signals") if isinstance(
+            data.get("review_signals"), dict) else {},
         "estimates": data.get("estimates") or {},
         "sources": sources,
         "note": ("Grounded in web sources returned by Gemini Google "
@@ -2458,6 +2967,15 @@ def render_result_html(report: dict[str, Any]) -> str:
                      + "".join(f"<li>{esc(pg['url'])}</li>"
                                for pg in report["pages_checked"])
                      + "</ul></section>")
+    sig = report.get("outside_in_signals") or {}
+    if sig:
+        parts.append("<section class='card'><p class='eyebrow'>"
+                     "Outside-in triangulation</p><h2>Signals behind "
+                     "the estimates</h2><p class='hint'>Proxies only, "
+                     "each labelled. None of this is company data.</p><ul>")
+        for line in _signal_lines(report)[3:]:
+            parts.append(f"<li>{esc(line[2:])}</li>")
+        parts.append("</ul></section>")
     parts.append("<section class='card'><h2>Evidence (sourced)</h2>")
     if report.get("evidence"):
         parts.append("<ul>" + "".join(
@@ -2591,9 +3109,22 @@ def process_request(data: dict[str, Any], fetcher=None,
                 inp, outside_text, fetched, pages = \
                     candidate, text, True, found_pages
                 fetch_error = ""
+    competitor_pages, competitor_error = None, ""
+    if research and not fetch_opt_out:
+        for comp in research.get("competitors") or []:
+            comp_url = str(comp.get("website") or "").strip() \
+                if isinstance(comp, dict) else ""
+            if comp_url.startswith(("http://", "https://")):
+                _, competitor_error, comp_ok, comp_pages = _fetch_into(
+                    replace(inp, website=comp_url), fetcher)
+                if comp_ok:
+                    competitor_pages = comp_pages[:3]
+                break
     report = build_report(inp, outside_text, website_fetched=fetched,
                           fetch_error=fetch_error, pages=pages,
-                          research=research)
+                          research=research,
+                          competitor_pages=competitor_pages,
+                          competitor_fetch_error=competitor_error)
     if want_narrative:
         report["narrative"] = model_narrative(report)
     return report
