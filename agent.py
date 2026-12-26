@@ -39,6 +39,8 @@ Safety defaults:
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import html
 import ipaddress
 import json
@@ -1785,10 +1787,22 @@ def build_report(inp: Inputs, outside_text: str = "",
     if not pages:
         gaps.append("No public website pages were checked; classification "
                     "rests on research and/or supplied notes.")
+    if research.get("cached"):
+        gaps.append(
+            "Research served from the in-memory cache (age "
+            f"{research.get('cache_age_seconds', 0):g}s of a "
+            f"{research.get('cache_ttl_seconds', 21600):g}s TTL); "
+            "re-run after expiry for fresh research.")
     if research.get("mode") == "knowledge_unverified":
         gaps.append("Gemini research is model knowledge, UNVERIFIED by "
                     "web sources. Treat identification and estimates as "
                     "provisional until checked.")
+        if research.get("failures"):
+            summary = _research_failure_summary(research)
+            if summary:
+                gaps.append("Some research routes failed "
+                            f"({summary}); the UNVERIFIED knowledge "
+                            "result above was used.")
     elif research.get("mode") in (None, "none"):
         summary = _research_failure_summary(research)
         gaps.append("Research unavailable"
@@ -2140,6 +2154,134 @@ def render_markdown(report: dict[str, Any]) -> str:
 _CONNECTOR_GATEWAY_HOSTS = ("sprite.internal", "api.sprites.dev")
 _discovery_cache: dict[str, Any] = {}
 
+# In-memory quota cache: a successful identified research result and a
+# successful honest model narrative are reused for 6 hours, so repeat
+# demo runs for the same brand make no Gemini call at all. Failures and
+# unidentified research are never cached (a retry may succeed / ground).
+# COST_OPS_CACHE_TTL_SECONDS=0 disables. Per-process only; a restart
+# clears it. Deep copies in/out so callers cannot mutate cached data.
+_CACHE_LOCK = threading.Lock()
+_research_cache: dict[str, tuple[float, float, dict[str, Any]]] = {}
+_narrative_cache: dict[str, tuple[float, float, dict[str, Any]]] = {}
+_sprite_internal_cache: dict[str, bool] = {}
+
+
+def _cache_ttl_seconds() -> float:
+    try:
+        return float(os.environ.get(
+            "COST_OPS_CACHE_TTL_SECONDS", "21600") or 21600)
+    except ValueError:
+        return 21600.0
+
+
+def _clear_caches() -> None:
+    with _CACHE_LOCK:
+        _research_cache.clear()
+        _narrative_cache.clear()
+        _sprite_internal_cache.clear()
+
+
+def _cache_get(cache: dict, key: str) -> dict[str, Any] | None:
+    ttl = _cache_ttl_seconds()
+    if ttl <= 0:
+        return None
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = cache.get(key)
+        if not entry:
+            return None
+        expires, stored, value = entry
+        if now >= expires:
+            cache.pop(key, None)
+            return None
+        hit = copy.deepcopy(value)
+    hit["cached"] = True
+    hit["cache_age_seconds"] = round(now - stored, 1)
+    hit["cache_ttl_seconds"] = ttl
+    return hit
+
+
+def _cache_put(cache: dict, key: str, value: dict[str, Any]) -> None:
+    ttl = _cache_ttl_seconds()
+    if ttl <= 0:
+        return
+    now = time.monotonic()
+    stored = copy.deepcopy(value)
+    stored.pop("cached", None)
+    stored.pop("cache_age_seconds", None)
+    stored.pop("cache_ttl_seconds", None)
+    with _CACHE_LOCK:
+        # Bound memory: drop expired, then oldest if still large.
+        for k in [k for k, v in cache.items() if now >= v[0]]:
+            cache.pop(k, None)
+        while len(cache) >= 128:
+            cache.pop(min(cache, key=lambda k: cache[k][1]), None)
+        cache[key] = (now + ttl, now, stored)
+
+
+def _norm_key_text(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().casefold()
+
+
+def _research_cache_key(brand: str, website: str, notes: str) -> str:
+    return json.dumps([
+        _norm_key_text(brand),
+        _norm_key_text(website).rstrip("/"),
+        _norm_key_text(notes),
+        os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        os.environ.get("COST_OPS_MODEL_PROVIDER", "auto").strip().lower(),
+    ], ensure_ascii=False)
+
+
+def _sprite_internal_resolvable() -> bool:
+    """Can sprite.internal resolve here? Env-detected, cached per process.
+
+    A Fly Machine (FLY_APP_NAME/FLY_MACHINE_ID set) is not a Sprite, so
+    sprite.internal cannot resolve there; probing it only burns time and
+    produces gaierror noise. COST_OPS_SPRITE_INTERNAL=reachable|
+    unreachable overrides detection (operator/test use).
+    """
+    override = os.environ.get(
+        "COST_OPS_SPRITE_INTERNAL", "").strip().lower()
+    if override in ("reachable", "yes", "true", "1"):
+        return True
+    if override in ("unreachable", "no", "false", "0"):
+        return False
+    if os.environ.get("FLY_APP_NAME") or os.environ.get("FLY_MACHINE_ID"):
+        return False
+    with _CACHE_LOCK:
+        if "resolvable" in _sprite_internal_cache:
+            return _sprite_internal_cache["resolvable"]
+    try:
+        socket.getaddrinfo("sprite.internal", 80, type=socket.SOCK_STREAM)
+        resolvable = True
+    except OSError:
+        resolvable = False
+    with _CACHE_LOCK:
+        _sprite_internal_cache["resolvable"] = resolvable
+    return resolvable
+
+
+def _skip_connector_route(choice: str) -> bool:
+    """Skip the Sprites connector when it cannot work and direct can.
+
+    Only in auto mode, only when a direct Gemini key is configured, and
+    only when the gateway host is sprite.internal and that name does not
+    resolve in this environment (public Fly Machine). Inside a Sprite
+    (resolvable, usually no direct key) the connector is still used.
+    An explicit sprites-gemini choice is never skipped.
+    """
+    if choice != "auto":
+        return False
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        return False
+    gateway = os.environ.get(
+        "SPRITES_GEMINI_GATEWAY", DEFAULT_SPRITES_GEMINI_GATEWAY)
+    if urlparse(gateway).hostname != "sprite.internal":
+        return False
+    return not _sprite_internal_resolvable()
+
+
 
 def _valid_gateway_url(url: str, *, operator_supplied: bool) -> bool:
     parsed = urlparse(url or "")
@@ -2237,7 +2379,11 @@ def narrative_prompt(report: dict[str, Any]) -> str:
         "competitor_compare": report.get("competitor_compare"),
         "research": {k: (report.get("research") or {}).get(k)
                      for k in ("mode", "summary", "sources", "note")},
-        "evidence_gaps": report.get("evidence_gaps"),
+        # Cache-age gap excluded: it changes every warm run and must
+        # not bust the narrative cache it describes.
+        "evidence_gaps": [g for g in report.get("evidence_gaps") or []
+                          if not str(g).startswith(
+                              "Research served from the in-memory cache")],
         "qualification_questions": report.get("qualification_questions"),
         "cost_model": report.get("cost_model"),
     }
@@ -2502,9 +2648,9 @@ def gemini_narrative(report: dict[str, Any]) -> str | None:
 #
 # The user should not have to know volume/minutes/wage. Gemini researches
 # the business by name through the Sprites connector, or directly via
-# GEMINI_API_KEY on the public Machine where no connector exists: first
-# with the google_search grounding tool, and if that returns no grounded
-# sources, the same answer is labelled knowledge_unverified. Research identifies
+# GEMINI_API_KEY on the public Machine where no connector exists:
+# knowledge-only first (labelled knowledge_unverified), google_search
+# grounding only if knowledge cannot identify the business. Research identifies
 # the business, finds its website, summarises public evidence and proposes
 # driver estimate ranges. Code validates/clamps every range and does all
 # maths; research numbers are estimates, never company data.
@@ -2745,20 +2891,29 @@ def _research_failure_record(failures: list[dict[str, Any]],
 
 def gemini_research(brand: str, website: str = "",
                     notes: str = "") -> dict[str, Any]:
-    """Research by name: grounded first, knowledge fallback labelled.
+    """Research by name: knowledge first, grounded only if needed.
 
+    Quota order: a knowledge-only call first (no google_search tool,
+    the call that was 429ing on grounding quota). If it identifies the
+    business, that result is used and labelled knowledge_unverified /
+    UNVERIFIED everywhere; no grounded call is spent. Grounded search
+    is tried only when knowledge cannot identify the business (or the
+    knowledge call fails), and a grounded answer with web sources is
+    labelled grounded; without sources it stays UNVERIFIED.
     Routes, as available: direct Gemini API first when GEMINI_API_KEY
-    is configured (public Machine, where sprite.internal cannot
-    resolve and would only burn time failing), then the Sprites
-    connector gateway (inside a Sprite, where no direct key is set).
-    Grounded search is tried on every available route before any
-    knowledge-only call. Transient 429/5xx/timeout failures retry up
-    to 3 attempts with backoff inside _post_json. If every route
-    fails, returns a mode=none record with unavailable=True and safe
-    failure details (provider, grounded/knowledge, HTTP status and
-    class, attempts; never a body or credential) instead of None, so
-    callers can say "research unavailable, retry" rather than
-    mislabelling a quota/timeout failure as insufficient evidence.
+    is configured, then the Sprites connector gateway, except the
+    connector is skipped entirely in auto mode when a direct key is
+    configured and sprite.internal does not resolve in this
+    environment (public Fly Machine). Successful identified research
+    is cached in memory for 6 hours per brand/website/notes, so a
+    repeat run makes no Gemini call. Transient 429/5xx/timeout
+    failures retry up to 3 attempts with backoff inside _post_json.
+    If every route fails, returns a mode=none record with
+    unavailable=True and safe failure details (provider,
+    grounded/knowledge, HTTP status and class, attempts; never a
+    body or credential) instead of None, so callers can say
+    "research unavailable, retry" rather than mislabelling a
+    quota/timeout failure as insufficient evidence.
     """
     if os.environ.get("COST_OPS_RESEARCH", "").strip().lower() in (
             "off", "0", "false", "no"):
@@ -2773,11 +2928,16 @@ def gemini_research(brand: str, website: str = "",
             [_failure("disabled", detail="model provider set to none")],
             note="Research is disabled by operator configuration; "
                  "classification rests on supplied website/notes only.")
+    cache_key = _research_cache_key(brand, website, notes)
+    cached = _cache_get(_research_cache, cache_key)
+    if cached is not None:
+        return cached
     transports: list[tuple[str, bool]] = []
     if choice in ("auto", "gemini") and \
             os.environ.get("GEMINI_API_KEY", "").strip():
         transports.append(("gemini-direct", True))
-    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector"):
+    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector") \
+            and not _skip_connector_route(choice):
         transports.append(("sprites-gemini-connector", False))
     if choice == "gemini" and not transports:
         transports.append(("gemini-direct", True))  # records not_configured
@@ -2787,7 +2947,8 @@ def gemini_research(brand: str, website: str = "",
     prompt = research_prompt(brand, website, notes)
     failures: list[dict[str, Any]] = []
     ungrounded_candidate: dict[str, Any] | None = None
-    for grounded in (True, False):
+    unidentified_candidate: dict[str, Any] | None = None
+    for grounded in (False, True):
         for provider, direct in transports:
             data, failure = _gemini_generate_result(
                 prompt, grounded=grounded, direct=direct)
@@ -2811,19 +2972,75 @@ def gemini_research(brand: str, website: str = "",
                     "provider": provider,
                     "research_mode": "grounded" if grounded else "knowledge"})
                 continue
-            if parsed["mode"] == "grounded" or not grounded:
+            if not grounded and parsed.get("identified"):
+                # Knowledge identified it: use it, labelled UNVERIFIED,
+                # and spend no grounded call.
+                if failures:
+                    parsed["failures"] = failures
+                _cache_put(_research_cache, cache_key, parsed)
+                return parsed
+            if grounded and parsed.get("identified"):
+                if failures:
+                    parsed["failures"] = failures
+                _cache_put(_research_cache, cache_key, parsed)
+                return parsed
+            if grounded and parsed["mode"] == "grounded":
+                # Grounded sources but still unidentified: honest
+                # refusal material; do not spend more calls. Not
+                # cached, so a later retry can re-check.
                 if failures:
                     parsed["failures"] = failures
                 return parsed
-            # Grounded call answered without web sources: keep it as a
-            # labelled-unverified candidate, but still give the next
-            # route its chance to actually ground the research.
-            ungrounded_candidate = ungrounded_candidate or parsed
+            # Unidentified (or grounded answer without web sources):
+            # keep as candidate and give the next route / grounded
+            # pass its chance to identify the business.
+            if grounded:
+                ungrounded_candidate = ungrounded_candidate or parsed
+            else:
+                unidentified_candidate = \
+                    unidentified_candidate or parsed
         if ungrounded_candidate:
             if failures:
                 ungrounded_candidate["failures"] = failures
             return ungrounded_candidate
+    if unidentified_candidate is not None:
+        # Every grounded route failed too; the knowledge answer that
+        # could not identify the business is still the honest result,
+        # with the grounded failures attached. Not cached.
+        if failures:
+            unidentified_candidate["failures"] = failures
+        return unidentified_candidate
     return _research_failure_record(failures)
+
+
+def _narrative_cache_key(report: dict[str, Any], choice: str) -> str:
+    """Fingerprint of everything the narrative may cite or quote.
+
+    Keyed by brand plus the report facts, so the same brand with
+    different overrides/evidence never reuses a stale narrative.
+    """
+    payload = {
+        "brand": _norm_key_text(str(report.get("brand") or "")),
+        "choice": choice,
+        "model": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        "website": report.get("website"),
+        "status": report.get("status"),
+        "workflow_type": report.get("workflow_type"),
+        "inputs": report.get("inputs"),
+        "cost_model": report.get("cost_model"),
+        "estimates": report.get("estimates"),
+        "evidence": report.get("evidence"),
+        "competitors": report.get("competitors"),
+        "research_mode": (report.get("research") or {}).get("mode"),
+        "research_summary": (report.get("research") or {}).get("summary"),
+        # Cache-age gap excluded: it changes every warm run and must
+        # not bust the narrative cache it describes.
+        "evidence_gaps": [g for g in report.get("evidence_gaps") or []
+                          if not str(g).startswith(
+                              "Research served from the in-memory cache")],
+    }
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def model_narrative(report: dict[str, Any]) -> dict[str, Any]:
@@ -2831,11 +3048,23 @@ def model_narrative(report: dict[str, Any]) -> dict[str, Any]:
 
     Model output that invents costs (null model) or ignores the evidence
     citations is rejected, not shown; the deterministic summary stands in.
+    A successful honest model narrative is cached in memory for 6 hours
+    (same brand + same report facts), so a repeat demo run makes no
+    narrative call. The narrative cannot reuse the research call: it
+    must cite fetched evidence and quote the finished deterministic
+    maths, neither of which exists when research runs, so it stays a
+    second call on a cold cache and zero calls on a warm one.
     """
     choice = os.environ.get(
         "COST_OPS_MODEL_PROVIDER", "auto").strip().lower() or "auto"
+    cache_key = _narrative_cache_key(report, choice)
+    if choice != "none":
+        cached = _cache_get(_narrative_cache, cache_key)
+        if cached is not None:
+            return cached
     routes: list[tuple[str, Any]] = []
-    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector"):
+    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector") \
+            and not _skip_connector_route(choice):
         routes.append(("sprites-gemini-connector", sprites_gemini_narrative))
     if choice in ("auto", "deepseek", "custom", "custom_api"):
         routes.append(("deepseek-connector", deepseek_connector_narrative))
@@ -2848,9 +3077,11 @@ def model_narrative(report: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             text = None
         if text and narrative_is_honest(text, report):
-            return {"provider": provider, "text": text,
-                    "citations": _evidence_index(report),
-                    "rejected_providers": rejected}
+            result = {"provider": provider, "text": text,
+                      "citations": _evidence_index(report),
+                      "rejected_providers": rejected, "cached": False}
+            _cache_put(_narrative_cache, cache_key, result)
+            return result
         if text:
             rejected.append(provider)
     return {"provider": "deterministic (no model connector/key available"
@@ -2874,12 +3105,20 @@ def provider_status() -> dict[str, Any]:
         "deepseek_model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
         "gemini_key_configured": bool(
             os.environ.get("GEMINI_API_KEY", "").strip()),
-        "research": "Gemini google_search grounding, direct API first "
-                    "if GEMINI_API_KEY is configured then Sprites "
-                    "connector; knowledge fallback labelled unverified; "
+        "research": "Gemini knowledge research first (labelled "
+                    "UNVERIFIED); google_search grounding only if "
+                    "knowledge cannot identify the business; direct "
+                    "API first if GEMINI_API_KEY is configured, "
+                    "Sprites connector skipped when sprite.internal "
+                    "does not resolve here; successful research and "
+                    "narrative cached in memory 6h per brand; "
                     "transient 429/5xx/timeout retried 3x with backoff; "
                     "persistent failure returns research unavailable "
                     "with status class; COST_OPS_RESEARCH=off disables",
+        "cache_ttl_seconds": _cache_ttl_seconds(),
+        "connector_route_skipped": _skip_connector_route(
+            os.environ.get("COST_OPS_MODEL_PROVIDER", "auto")
+            .strip().lower() or "auto"),
         "fallback": "deterministic evidence-cited narrative",
         "note": "Connector credentials stay in the Sprites connector, "
                 "outside this code; gateway calls send no Authorization.",
@@ -3523,7 +3762,8 @@ def process_request(data: dict[str, Any], fetcher=None,
 
     Only brand is required. Website/notes optional; manual cost drivers
     are optional overrides. The agent fetches a supplied website,
-    researches the business by name with Gemini (grounded search first),
+    researches the business by name with Gemini (knowledge first,
+    grounded only if unidentified; 6h in-memory cache per brand),
     fetches a discovered website, classifies, estimates driver ranges,
     and runs deterministic low/base/high maths with a 50% haircut.
     fetcher/researcher are injectable for tests.

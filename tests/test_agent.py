@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import agent as _agent_module  # noqa: E402
 from agent import (  # noqa: E402
     Inputs,
     build_cost_model,
@@ -18,7 +19,12 @@ from agent import (  # noqa: E402
 )
 
 
-class CostModelTests(unittest.TestCase):
+class CacheClearingTestCase(unittest.TestCase):
+    def setUp(self):
+        _agent_module._clear_caches()
+
+
+class CostModelTests(CacheClearingTestCase):
     def test_hand_checked_maths(self):
         # 8 min at 2500/hour = 333.33; 8% x 1500 = 120; total 453.33
         # 4 min = 166.67; failures halved = 60; total 226.67
@@ -55,7 +61,7 @@ class CostModelTests(unittest.TestCase):
                 brand="X", manual_minutes_per_unit=4, target_minutes_per_unit=8))
 
 
-class ReportTests(unittest.TestCase):
+class ReportTests(CacheClearingTestCase):
     def test_logistics_detection_and_signals(self):
         report = build_report(Inputs(
             brand="Sample Logistics (fictional)",
@@ -96,7 +102,7 @@ class ReportTests(unittest.TestCase):
 
 
 
-class NarrativeFormattingTests(unittest.TestCase):
+class NarrativeFormattingTests(CacheClearingTestCase):
     SAMPLE = (
         "### Evidence * Market Square operates retail stores [E1]. "
         "### Inference and Assumptions * **Inference:** order flow is "
@@ -162,7 +168,7 @@ EXPLICIT = {
 }
 
 
-class ClassificationGateTests(unittest.TestCase):
+class ClassificationGateTests(CacheClearingTestCase):
     def test_portfolio_refused_even_with_explicit_inputs(self):
         from agent import process_request
         seen = []
@@ -259,7 +265,7 @@ class ClassificationGateTests(unittest.TestCase):
             fetch_website_text("http://127.0.0.1:8080/")
 
 
-class Level0EvidenceTests(unittest.TestCase):
+class Level0EvidenceTests(CacheClearingTestCase):
     def _pages(self):
         return {
             "https://example.com": {
@@ -342,7 +348,7 @@ class Level0EvidenceTests(unittest.TestCase):
         self.assertTrue(report["evidence"])
 
 
-class FetchPageRegressionTests(unittest.TestCase):
+class FetchPageRegressionTests(CacheClearingTestCase):
     def test_fetch_page_parses_links_and_bundle_follows_them(self):
         # Regression: live fetch_error "name 'links' is not defined".
         import agent
@@ -396,7 +402,7 @@ class FetchPageRegressionTests(unittest.TestCase):
         self.assertNotIn("fetch_error", report)
 
 
-class NarrativeProviderTests(unittest.TestCase):
+class NarrativeProviderTests(CacheClearingTestCase):
     def _refusal(self):
         from agent import process_request
         return process_request(
@@ -548,7 +554,7 @@ class NarrativeProviderTests(unittest.TestCase):
         self.assertNotIn("secret-value-must-not-appear", json.dumps(status))
 
 
-class DemoUiTests(unittest.TestCase):
+class DemoUiTests(CacheClearingTestCase):
     def test_sample_buttons_present_and_no_form_defaults(self):
         from agent import FORM_HTML
         self.assertIn("sample-portfolio", FORM_HTML)
@@ -610,7 +616,7 @@ GROUNDED_RESEARCH = {
 }
 
 
-class NameFirstResearchTests(unittest.TestCase):
+class NameFirstResearchTests(CacheClearingTestCase):
     def test_name_only_grounded_research_models_and_fetches_found_site(self):
         from agent import process_request
         fetched = []
@@ -809,7 +815,7 @@ class NameFirstResearchTests(unittest.TestCase):
         self.assertIn('id="form-error"', FORM_HTML)
         self.assertIn("target minutes override is higher", FORM_HTML)
 
-    def test_gemini_grounding_payload_and_source_parsing(self):
+    def test_knowledge_first_no_grounding_call_when_identified(self):
         import agent
         seen = []
         def fake_post(url, payload, headers):
@@ -829,13 +835,16 @@ class NameFirstResearchTests(unittest.TestCase):
             os.environ.pop("COST_OPS_RESEARCH", None)
             os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
             research = agent.gemini_research("Heyfood")
-        self.assertEqual(research["mode"], "grounded")
-        self.assertEqual(research["sources"][0]["url"],
-                         "https://source.example/x")
-        self.assertEqual(seen[0][1]["tools"], [{"google_search": {}}])
+        # Knowledge identified it: exactly one call, no google_search
+        # tool spent, honestly labelled UNVERIFIED, sources dropped.
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("tools", seen[0][1])
+        self.assertEqual(research["mode"], "knowledge_unverified")
+        self.assertIn("UNVERIFIED", research["note"])
+        self.assertEqual(research["sources"], [])
         self.assertEqual(seen[0][2], {})  # no credential header
 
-    def test_grounding_failure_falls_back_to_labelled_knowledge(self):
+    def test_knowledge_success_spends_no_grounded_call(self):
         import agent
         calls = []
         def fake_post(url, payload, headers):
@@ -851,7 +860,8 @@ class NameFirstResearchTests(unittest.TestCase):
             os.environ.pop("COST_OPS_RESEARCH", None)
             os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
             research = agent.gemini_research("Example Logistics")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("tools", calls[0])
         self.assertEqual(research["mode"], "knowledge_unverified")
         self.assertIn("UNVERIFIED", research["note"])
 
@@ -883,15 +893,14 @@ class NameFirstResearchTests(unittest.TestCase):
             os.environ.pop("COST_OPS_RESEARCH", None)
             os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
             research = agent.gemini_research("Heyfood")
-        self.assertEqual(research["mode"], "grounded")
+        self.assertEqual(research["mode"], "knowledge_unverified")
         self.assertEqual(research["provider"], "gemini-direct")
         self.assertEqual(research["website"], "https://heyfood.example")
-        self.assertEqual(research["sources"][0]["url"],
-                         "https://source.example/heyfood")
+        self.assertEqual(research["sources"], [])
         direct = [s for s in seen if "generativelanguage" in s[0]]
         self.assertEqual(len(direct), 1)
         self.assertIn(":generateContent", direct[0][0])
-        self.assertEqual(direct[0][1]["tools"], [{"google_search": {}}])
+        self.assertNotIn("tools", direct[0][1])
         self.assertEqual(direct[0][2],
                          {"x-goog-api-key": "test-key-not-a-real-secret"})
         # Direct route is tried first when a key is configured, so the
@@ -919,7 +928,7 @@ class NameFirstResearchTests(unittest.TestCase):
         self.assertIn("UNVERIFIED", research["note"])
         self.assertEqual(research["sources"], [])
 
-    def test_ungrounded_gateway_answer_does_not_block_direct_grounding(self):
+    def test_knowledge_direct_identified_connector_never_called(self):
         import agent
         body = {"identified": True, "operational": True,
                 "workflow_type": "food", "summary": "Food delivery."}
@@ -937,11 +946,11 @@ class NameFirstResearchTests(unittest.TestCase):
             os.environ.pop("COST_OPS_RESEARCH", None)
             os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
             research = agent.gemini_research("Heyfood")
-        self.assertEqual(research["mode"], "grounded")
+        self.assertEqual(research["mode"], "knowledge_unverified")
         self.assertEqual(research["provider"], "gemini-direct")
 
 
-class PremiumUiTests(unittest.TestCase):
+class PremiumUiTests(CacheClearingTestCase):
     def test_name_first_premium_form(self):
         from agent import FORM_HTML
         for needle in ("Bricolage", "Instrument Sans", "Space Mono",
@@ -970,7 +979,7 @@ class PremiumUiTests(unittest.TestCase):
             self.assertIn(needle, page)
 
 
-class ConsistencyGuardTests(unittest.TestCase):
+class ConsistencyGuardTests(CacheClearingTestCase):
     """Research type/unit is truth; keyword type never blends drivers."""
 
     def _research(self, workflow, unit, summary):
@@ -1077,7 +1086,7 @@ class ConsistencyGuardTests(unittest.TestCase):
         self.assertEqual(estimates["drivers"]["volume_per_day"]["base"], 60)
 
 
-class OutsideInTriangulationTests(unittest.TestCase):
+class OutsideInTriangulationTests(CacheClearingTestCase):
     RESEARCH = {
         "mode": "knowledge_unverified", "identified": True,
         "operational": True, "workflow_type": "food", "unit": "order",
@@ -1189,7 +1198,7 @@ class OutsideInTriangulationTests(unittest.TestCase):
                          "https://glovo.example")
 
 
-class ResearchFailureTests(unittest.TestCase):
+class ResearchFailureTests(CacheClearingTestCase):
     """429/timeout must retry, then say research unavailable, retry.
 
     Regression: Glovo/Chowdeck name-only runs showed Research: none and
@@ -1267,8 +1276,10 @@ class ResearchFailureTests(unittest.TestCase):
             os.environ.pop("COST_OPS_RESEARCH", None)
             os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
             report = agent.process_request({"brand": "Glovo"})
-        # grounded direct x3, grounded connector x3,
-        # knowledge direct x3, knowledge connector x3
+        # knowledge direct x3, knowledge connector x3,
+        # grounded direct x3, grounded connector x3
+        # (connector included here: sprite.internal resolves in this
+        # test environment and no Fly env is set)
         self.assertEqual(len(calls), 12)
         self.assertIsNone(report["cost_model"])
         self.assertTrue(report["research_unavailable"])
@@ -1300,7 +1311,7 @@ class ResearchFailureTests(unittest.TestCase):
         self.assertNotIn("test-key", blob)
         self.assertNotIn("quota body", blob)
 
-    def test_timeout_retried_then_knowledge_success(self):
+    def test_knowledge_timeout_then_grounded_success(self):
         import agent
         calls = []
         body = {"identified": True, "operational": True,
@@ -1308,8 +1319,9 @@ class ResearchFailureTests(unittest.TestCase):
 
         def fake_post(url, payload, headers):
             calls.append((url, "tools" in payload))
-            if "tools" in payload:
-                # Simulate _post_json exhausting timeout retries.
+            if "tools" not in payload:
+                # Knowledge call: simulate _post_json exhausting
+                # timeout retries, so grounded is tried next.
                 agent._post_state.failure = agent._failure(
                     "timeout", retryable=True, attempts=3,
                     detail="request timed out")
@@ -1323,9 +1335,13 @@ class ResearchFailureTests(unittest.TestCase):
             os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
             os.environ.pop("GEMINI_API_KEY", None)
             research = agent.gemini_research("Glovo")
+        self.assertEqual([c[1] for c in calls], [False, True])
+        # Grounded answer carried no web sources: still UNVERIFIED.
         self.assertEqual(research["mode"], "knowledge_unverified")
         self.assertTrue(research["identified"])
         self.assertEqual(research["failures"][0]["kind"], "timeout")
+        self.assertEqual(research["failures"][0]["research_mode"],
+                         "knowledge")
         self.assertEqual(research["failures"][0]["attempts"], 3)
 
     def test_supplied_website_classifies_despite_research_failure(self):
@@ -1346,3 +1362,175 @@ class ResearchFailureTests(unittest.TestCase):
         self.assertTrue(any("Research unavailable" in g
                             and "429" in g
                             for g in report["evidence_gaps"]))
+
+
+class QuotaCacheTests(CacheClearingTestCase):
+    """Quota burn: 6h cache, knowledge-first, connector skip off-Sprite."""
+
+    BODY = {"identified": True, "operational": True,
+            "workflow_type": "food", "unit": "order", "website": "",
+            "summary": "Food delivery platform.",
+            "evidence": [{"snippet": "Delivers food by rider.",
+                          "source": "model knowledge"}],
+            "competitors": [], "scale_signals": [], "estimates": {}}
+
+    def _env(self, **extra):
+        env = {"GEMINI_API_KEY": "test-key-not-a-real-secret",
+               "FLY_APP_NAME": "cost-ops-agent-tony"}
+        env.update(extra)
+        return env
+
+    def test_research_cache_hit_no_second_call(self):
+        import agent
+        calls = []
+
+        def fake_post(url, payload, headers):
+            calls.append(url)
+            return {"candidates": [{"content": {"parts": [
+                {"text": json.dumps(self.BODY)}]}}]}
+
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, self._env(),
+                                         clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            first = agent.gemini_research("Chowdeck")
+            first["summary"] = "mutated by caller"
+            # Same brand, different case/spacing: cache hit, no call,
+            # and caller mutation did not poison the cached copy.
+            second = agent.gemini_research("  chowdeck ")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(first.get("cached"))
+        self.assertTrue(second["cached"])
+        self.assertEqual(second["cache_ttl_seconds"], 21600)
+        self.assertEqual(second["summary"], "Food delivery platform.")
+        self.assertFalse(any("sprite.internal" in u for u in calls))
+
+    def test_process_request_repeat_run_makes_no_gemini_calls(self):
+        import agent
+        calls = []
+
+        def fake_post(url, payload, headers):
+            prompt = payload["contents"][0]["parts"][0]["text"]
+            calls.append((url, "tools" in payload))
+            if "Research this business" in prompt:
+                text = json.dumps(self.BODY)
+            else:
+                text = ("### Evidence\n- Food delivery by rider [E1].\n"
+                        "### Inference and Assumptions\n- Estimates are "
+                        "UNVERIFIED ranges, not company data.")
+            return {"candidates": [{"content": {"parts": [
+                {"text": text}]}}]}
+
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, self._env(),
+                                         clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            one = agent.process_request(
+                {"brand": "Chowdeck", "narrative": True})
+            calls_after_first = len(calls)
+            two = agent.process_request(
+                {"brand": "Chowdeck", "narrative": True})
+        # Cold run: 1 knowledge research + 1 narrative. No grounded
+        # call, no connector call. Warm run: zero new calls.
+        self.assertEqual(calls_after_first, 2)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(not grounded for _, grounded in calls))
+        self.assertFalse(any("sprite.internal" in u for u, _ in calls))
+        self.assertEqual(one["status"], "modelled")
+        self.assertEqual(two["status"], "modelled")
+        self.assertTrue(two["research"]["cached"])
+        self.assertTrue(two["narrative"]["cached"])
+        self.assertEqual(one["narrative"]["text"],
+                         two["narrative"]["text"])
+        self.assertTrue(any("in-memory cache" in g
+                            for g in two["evidence_gaps"]))
+
+    def test_grounded_only_when_knowledge_unidentified(self):
+        import agent
+        calls = []
+
+        def fake_post(url, payload, headers):
+            grounded = "tools" in payload
+            calls.append(grounded)
+            body = (self.BODY if grounded else
+                    {"identified": False, "operational": False,
+                     "workflow_type": "", "summary": "Unknown."})
+            candidate = {"content": {"parts": [
+                {"text": json.dumps(body)}]}}
+            if grounded:
+                candidate["groundingMetadata"] = {"groundingChunks": [
+                    {"web": {"uri": "https://source.example/x",
+                             "title": "Source X"}}]}
+            return {"candidates": [candidate]}
+
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, self._env(),
+                                         clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            research = agent.gemini_research("Obscure Brand")
+        self.assertEqual(calls, [False, True])
+        self.assertEqual(research["mode"], "grounded")
+        self.assertEqual(research["sources"][0]["url"],
+                         "https://source.example/x")
+
+    def test_connector_skipped_on_fly_machine_with_direct_key(self):
+        import agent
+        calls = []
+
+        def fake_post(url, payload, headers):
+            calls.append(url)
+            agent._post_state.failure = agent._failure(
+                "rate_limited", status=429, retryable=True, attempts=3,
+                detail="HTTP 429 rate limited")
+            return None
+
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, self._env(),
+                                         clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            self.assertTrue(agent._skip_connector_route("auto"))
+            research = agent.gemini_research("Glovo")
+            status = agent.provider_status()
+        # Knowledge + grounded, direct only: no gaierror connector leg.
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(any("sprite.internal" in u for u in calls))
+        self.assertEqual(
+            {(f["provider"], f["research_mode"])
+             for f in research["failures"]},
+            {("gemini-direct", "knowledge"),
+             ("gemini-direct", "grounded")})
+        self.assertTrue(status["connector_route_skipped"])
+        self.assertEqual(status["cache_ttl_seconds"], 21600)
+
+    def test_failures_not_cached_and_ttl_zero_disables(self):
+        import agent
+        calls = []
+
+        def fake_post(url, payload, headers):
+            calls.append(url)
+            if len(calls) <= 2:  # knowledge + grounded both fail
+                agent._post_state.failure = agent._failure(
+                    "rate_limited", status=429, retryable=True,
+                    attempts=3, detail="HTTP 429 rate limited")
+                return None
+            return {"candidates": [{"content": {"parts": [
+                {"text": json.dumps(self.BODY)}]}}]}
+
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, self._env(),
+                                         clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            failed = agent.gemini_research("Glovo")
+            retried = agent.gemini_research("Glovo")
+            self.assertEqual(failed["mode"], "none")
+            self.assertTrue(retried["identified"])
+            self.assertEqual(len(calls), 3)
+            # TTL 0: cache disabled, every run calls again.
+            os.environ["COST_OPS_CACHE_TTL_SECONDS"] = "0"
+            agent.gemini_research("Glovo")
+            self.assertEqual(len(calls), 4)
