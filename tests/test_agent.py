@@ -95,6 +95,57 @@ class ReportTests(unittest.TestCase):
         json.dumps(build_report(Inputs(brand="X")))
 
 
+
+class NarrativeFormattingTests(unittest.TestCase):
+    SAMPLE = (
+        "### Evidence * Market Square operates retail stores [E1]. "
+        "### Inference and Assumptions * **Inference:** order flow is "
+        "manual. * **Assumptions:** drivers are ranges. "
+        "### Where Money Leaks Money leaks during manual confirmation "
+        "and uncoordinated dispatch. "
+        "### What to Verify Before Quoting Savings * Verify volume. "
+        "* Verify minutes.")
+
+    def test_messy_inline_markdown_renders_clean(self):
+        import agent
+        out = agent.render_narrative_html(self.SAMPLE)
+        self.assertNotIn("###", out)
+        self.assertNotIn("**", out)
+        self.assertIn("<h3 class='narrative-heading'>Evidence</h3>", out)
+        self.assertIn("<strong>Inference:</strong>", out)
+        self.assertIn("<li>Verify volume.</li>", out)
+        self.assertIn("Money leaks during manual confirmation", out)
+        self.assertIn("<span class='cite'>[E1]</span>", out)
+
+    def test_narrative_html_is_escaped_before_markdown(self):
+        import agent
+        out = agent.render_narrative_html(
+            "### Evidence\n- <script>alert(1)</script> **bold** "
+            "<img src=x onerror=alert(2)>")
+        self.assertNotIn("<script>", out)
+        self.assertNotIn("<img", out)
+        self.assertIn("&lt;script&gt;", out)
+        self.assertIn("<strong>bold</strong>", out)
+
+    def test_result_page_uses_formatted_narrative(self):
+        import agent
+        report = agent.process_request(
+            {"brand": "Fictional Logistics Co (demo sample)",
+             "notes": "Logistics delivery dispatch rider courier. "
+                      "WhatsApp intake, delay, no rider, spreadsheet.",
+             "unit": "order", **EXPLICIT, "volume_per_day": 350,
+             "manual_minutes_per_unit": 8, "target_minutes_per_unit": 4},
+            researcher=lambda *a: None)
+        report["narrative"] = {"text": self.SAMPLE, "provider": "gemini"}
+        page = agent.render_result_html(report)
+        self.assertIn("narrative-card", page)
+        self.assertIn("narrative-heading", page)
+        # Raw markdown may remain only inside the full-report <pre>.
+        narrative_section = page.split("Full markdown report")[0]
+        self.assertNotIn("### Evidence", narrative_section)
+        self.assertNotIn("**Inference:**", narrative_section)
+
+
 if __name__ == "__main__":
     unittest.main()
 

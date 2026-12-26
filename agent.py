@@ -2122,6 +2122,11 @@ def narrative_prompt(report: dict[str, Any]) -> str:
         "low/base/high ranges with a 50% haircut, not company data, and "
         "say if research was unverified.",
         "Separate evidence from inference and assumptions explicitly.",
+        "Format with markdown: each section heading on its own line "
+        "(### Evidence, ### Inference and Assumptions, ### Where Money "
+        "Leaks, ### What to Fix First, ### What to Verify Before Quoting "
+        "Savings), each bullet on its own line starting with '- ', bold "
+        "only short labels. No raw HTML.",
     ]
     if not report.get("cost_model"):
         rules.append(
@@ -2736,6 +2741,36 @@ padding:1rem;border-radius:14px;overflow:auto;font-size:.86rem}
 details{margin-top:1rem}summary{cursor:pointer;font-weight:600}
 a{color:var(--gold);font-weight:600}
 li{margin:.35rem 0}.src{color:var(--muted);font-size:.85rem}
+.narrative-card{background:linear-gradient(165deg,#fffdf8,var(--cream))}
+.narrative-body{max-width:72ch}
+.narrative-body p{margin:.55rem 0;color:#2c2517}
+.narrative-heading{font-family:'Bricolage Grotesque',sans-serif;
+font-size:1.02rem;letter-spacing:.01em;margin:1.25rem 0 .5rem;
+padding-top:1rem;border-top:1px solid var(--line);color:var(--ink);
+display:flex;align-items:center;gap:.55rem}
+.narrative-heading::before{content:'';width:22px;height:3px;border-radius:99px;
+background:linear-gradient(90deg,var(--gold),var(--bright));flex:none}
+.narrative-body>.narrative-heading:first-child{margin-top:.2rem;
+padding-top:0;border-top:0}
+.narrative-body ul,.narrative-body ol{margin:.45rem 0 .8rem;padding:0;
+list-style:none}
+.narrative-body li{position:relative;margin:.5rem 0;padding-left:1.35rem}
+.narrative-body ul li::before{content:'';position:absolute;left:.1rem;
+top:.62em;width:7px;height:7px;border-radius:50%;
+background:var(--bright);box-shadow:0 0 0 3px rgba(201,162,39,.18)}
+.narrative-body ol{counter-reset:narr}
+.narrative-body ol li{counter-increment:narr}
+.narrative-body ol li::before{content:counter(narr);position:absolute;
+left:0;top:.05em;font-family:'Space Mono',monospace;font-size:.72rem;
+font-weight:700;color:var(--gold)}
+.narrative-body strong{color:var(--ink);font-weight:700}
+.narrative-body code{font-family:'Space Mono',monospace;font-size:.86em;
+background:var(--cream);border:1px solid var(--line);border-radius:6px;
+padding:.05rem .32rem}
+.cite{display:inline-block;font-family:'Space Mono',monospace;
+font-size:.72rem;font-weight:700;color:var(--gold);background:var(--cream);
+border:1px solid var(--line);border-radius:999px;padding:.02rem .42rem;
+vertical-align:.08em}
 .footer{color:var(--muted);font-size:.88rem;text-align:center;
 margin-top:2.4rem}
 @media(max-width:640px){.steps,.cols,.grid{grid-template-columns:1fr}
@@ -2851,6 +2886,100 @@ F('teardown-form').addEventListener('submit',()=>{
 </main></body></html>""".replace("__CSS__", _PAGE_CSS).replace("__FONTS__", _FONT_LINKS)
 
 
+
+_KNOWN_NARRATIVE_HEADINGS = (
+    "What to Verify Before Quoting Savings",
+    "Inference and Assumptions",
+    "Where Money Leaks",
+    "What to Fix First",
+    "Evidence", "Inference", "Assumptions", "Verdict", "Summary",
+    "Recommendation", "Next Steps", "Risks",
+)
+
+
+def _narrative_inline(escaped: str) -> str:
+    """Inline markdown on already-escaped text. No raw HTML can survive."""
+    out = re.sub(r"\[([^\]]+)\]\((?:https?://|mailto:)[^)\s]+\)",
+                 r"\1", escaped)
+    out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
+    out = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", out)
+    out = re.sub(r"__([^_]+)__", r"<strong>\1</strong>", out)
+    out = re.sub(r"(?<![\w*])\*([^\s*][^*]*?)\*(?![\w*])",
+                 r"<em>\1</em>", out)
+    out = re.sub(r"\[(E\d+)\]", r"<span class='cite'>[\1]</span>", out)
+    return out
+
+
+def render_narrative_html(text: str) -> str:
+    """Render model narrative markdown safely.
+
+    Handles proper line-based markdown and the messy single-paragraph
+    form models often return (inline ### headings and * bullets).
+    HTML is escaped before any markdown substitution, so model output
+    can never inject markup.
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    # Split inline headings/bullets onto their own lines.
+    raw = re.sub(r"\s+(#{1,6}\s+)", r"\n\1", raw)
+    raw = re.sub(r"\s+\*\s+(?=\*\*|[A-Z0-9])", "\n- ", raw)
+    raw = re.sub(r"\s+[-\u2022]\s+(?=\*\*|[A-Z0-9])", "\n- ", raw)
+    blocks: list[str] = []
+    list_tag: str | None = None
+
+    def close_list() -> None:
+        nonlocal list_tag
+        if list_tag:
+            blocks.append(f"</{list_tag}>")
+            list_tag = None
+
+    def add_item(tag: str, content: str) -> None:
+        nonlocal list_tag
+        if list_tag != tag:
+            close_list()
+            blocks.append(f"<{tag}>")
+            list_tag = tag
+        blocks.append(f"<li>{_narrative_inline(html.escape(content))}</li>")
+
+    for line in raw.split("\n"):
+        line = line.strip()
+        if not line:
+            close_list()
+            continue
+        heading = re.match(r"#{1,6}\s+(.*)$", line)
+        if heading:
+            close_list()
+            title = heading.group(1).strip().strip("*# ").strip()
+            rest = ""
+            for known in _KNOWN_NARRATIVE_HEADINGS:
+                if title.lower().startswith(known.lower()) and \
+                        len(title) > len(known):
+                    tail = title[len(known):].lstrip(" :.-")
+                    # Only split when the tail reads as body text, so a
+                    # longer genuine heading is left intact.
+                    if len(tail.split()) >= 4:
+                        title, rest = known, tail
+                    break
+            blocks.append(
+                "<h3 class='narrative-heading'>"
+                + _narrative_inline(html.escape(title)) + "</h3>")
+            if rest:
+                blocks.append(
+                    f"<p>{_narrative_inline(html.escape(rest))}</p>")
+            continue
+        bullet = re.match(r"[-*\u2022]\s+(.*)$", line)
+        if bullet:
+            add_item("ul", bullet.group(1).strip())
+            continue
+        numbered = re.match(r"\d+[.)]\s+(.*)$", line)
+        if numbered:
+            add_item("ol", numbered.group(1).strip())
+            continue
+        close_list()
+        blocks.append(f"<p>{_narrative_inline(html.escape(line))}</p>")
+    close_list()
+    return "<div class='narrative-body'>" + "".join(blocks) + "</div>"
+
+
 def render_result_html(report: dict[str, Any]) -> str:
     esc = html.escape
     modelled = bool(report.get("cost_model"))
@@ -2943,9 +3072,10 @@ def render_result_html(report: dict[str, Any]) -> str:
     narrative = report.get("narrative")
     if narrative:
         parts.append(
-            "<section class='card'><p class='eyebrow'>Narrative</p>"
-            f"<p>{esc(str(narrative.get('text', '')))}</p>"
-            f"<p class='src'>Provider: {esc(str(narrative.get('provider', '')))}"
+            "<section class='card narrative-card'>"
+            "<p class='eyebrow'>Narrative</p>"
+            + render_narrative_html(str(narrative.get('text', '')))
+            + f"<p class='src'>Provider: {esc(str(narrative.get('provider', '')))}"
             ". Maths is deterministic code; the model researches and "
             "narrates, and must cite evidence.</p></section>")
     if report.get("current_workflow") or report.get("likely_cost_leaks"):

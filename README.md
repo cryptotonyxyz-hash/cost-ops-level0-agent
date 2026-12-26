@@ -17,7 +17,7 @@ This is the Level 0 method an operations specialist uses before asking a busines
 - Outside-in triangulation, each signal labelled fetched/grounded/UNVERIFIED: (1) public scale signals (locations, downloads, followers, stated volume), (2) pricing and take rate with a deterministic revenue sanity cap (modelled cost per unit vs revenue per unit, or basket x take rate; warns, never rewrites the maths), (3) headcount and hiring signals (employees, open support/ops roles, salary clues), (4) process observation from fetched pages (support channels, visible steps, refund policy, response-time clues), (6) competitor workflow compare (first competitor site fetched when research returns its URL; channels/steps/refund compared, otherwise labelled research-only), plus review mining (rating, review count, complaint themes as a failure signal). Estimate rationale cites the signal behind each driver.
 - Qualification questions tell you exactly which estimates to verify first.
 - Nothing is sent anywhere. No customer message, no email, no spend.
-- Gemini researches and writes the evidence-cited narrative; deterministic code does all the maths. Narrative output that invents costs on a refusal, or skips evidence citations, is rejected and replaced with a deterministic cited summary.
+- Gemini researches and writes the evidence-cited narrative; deterministic code does all the maths. Narrative output that invents costs on a refusal, or skips evidence citations, is rejected and replaced with a deterministic cited summary. In the web UI the narrative markdown (headings, bullets, bold) is rendered with premium styling through an escape-first renderer, so no raw `###`/`**` shows and model output cannot inject HTML.
 
 ## Run it
 
