@@ -719,6 +719,96 @@ class NameFirstResearchTests(unittest.TestCase):
         for scen in report["cost_model"]["scenarios"].values():
             self.assertEqual(scen["units_per_month"], 999 * 26)
 
+    def test_crossing_researched_ranges_are_clamped_not_errors(self):
+        from agent import estimate_drivers
+        research = {
+            "mode": "knowledge_unverified", "workflow_type": "logistics",
+            "estimates": {
+                "manual_minutes_per_unit": {"range": [2, 3, 4]},
+                "target_minutes_per_unit": {"range": [5, 6, 7]},
+            },
+        }
+        base, estimates, scenarios = estimate_drivers(
+            Inputs(brand="Crossing Co"), "logistics", "delivery",
+            research)
+        target = estimates["drivers"]["target_minutes_per_unit"]
+        self.assertEqual(
+            (target["low"], target["base"], target["high"]),
+            (1.8, 2.7, 3.6))
+        self.assertTrue(estimates["range_repairs"])
+        for scenario in scenarios.values():
+            self.assertLessEqual(
+                scenario.target_minutes_per_unit,
+                scenario.manual_minutes_per_unit * 0.9)
+        self.assertEqual(base.target_minutes_per_unit, 2.7)
+
+    def test_low_scenario_crossing_pair_is_clamped(self):
+        from agent import estimate_drivers
+        research = {
+            "mode": "knowledge_unverified", "workflow_type": "logistics",
+            "estimates": {
+                "manual_minutes_per_unit": {"range": [2, 10, 20]},
+                "target_minutes_per_unit": {"range": [1, 5, 15]},
+            },
+        }
+        _, _, scenarios = estimate_drivers(
+            Inputs(brand="Crossing Co"), "logistics", "delivery",
+            research)
+        # Low pairs manual-low (2) with target-high (15): clamp to 1.8.
+        self.assertEqual(scenarios["low"].manual_minutes_per_unit, 2)
+        self.assertAlmostEqual(
+            scenarios["low"].target_minutes_per_unit, 1.8)
+        self.assertEqual(scenarios["base"].target_minutes_per_unit, 5)
+        self.assertEqual(scenarios["high"].target_minutes_per_unit, 1)
+
+    def test_single_override_crossing_estimate_is_repaired(self):
+        from agent import estimate_drivers
+        research = {
+            "mode": "knowledge_unverified", "workflow_type": "logistics",
+            "estimates": {
+                "manual_minutes_per_unit": {"range": [2, 3, 4]},
+                "target_minutes_per_unit": {"range": [5, 6, 7]},
+            },
+        }
+        # Manual override only: researched target clamps under it.
+        _, _, scenarios = estimate_drivers(
+            Inputs(brand="Crossing Co", manual_minutes_per_unit=2,
+                   supplied_fields=("manual_minutes_per_unit",)),
+            "logistics", "delivery", research)
+        for scenario in scenarios.values():
+            self.assertEqual(scenario.manual_minutes_per_unit, 2)
+            self.assertLessEqual(scenario.target_minutes_per_unit, 1.8)
+        # Target override only: exact target wins, manual range lifts.
+        _, _, scenarios = estimate_drivers(
+            Inputs(brand="Crossing Co", target_minutes_per_unit=10,
+                   supplied_fields=("target_minutes_per_unit",)),
+            "logistics", "delivery", research)
+        for scenario in scenarios.values():
+            self.assertEqual(scenario.target_minutes_per_unit, 10)
+            self.assertGreaterEqual(
+                scenario.manual_minutes_per_unit, 10 / 0.9)
+
+    def test_both_overrides_invalid_friendly_ui_not_raw_json(self):
+        from agent import FORM_HTML, _error_response, process_request
+        with self.assertRaisesRegex(
+                ValueError, "target minutes override is higher"):
+            process_request(
+                {"brand": "Example Logistics",
+                 "manual_minutes_per_unit": 4,
+                 "target_minutes_per_unit": 8,
+                 "notes": "Logistics delivery dispatch rider courier"},
+                researcher=lambda *a: None)
+        body, content_type, status = _error_response(
+            "/teardown", ValueError(
+                "Your target minutes override is higher than your "
+                "manual minutes override."))
+        self.assertEqual(status, 400)
+        self.assertIn("text/html", content_type)
+        self.assertIn(b"Check your inputs", body)
+        self.assertNotIn(b'{"error"', body)
+        self.assertIn('id="form-error"', FORM_HTML)
+        self.assertIn("target minutes override is higher", FORM_HTML)
+
     def test_gemini_grounding_payload_and_source_parsing(self):
         import agent
         seen = []

@@ -98,7 +98,10 @@ class Inputs:
         if self.target_minutes_per_unit < 0:
             raise ValueError("target_minutes_per_unit cannot be negative")
         if self.target_minutes_per_unit > self.manual_minutes_per_unit:
-            raise ValueError("target minutes cannot exceed current manual minutes")
+            raise ValueError(
+                "Target minutes cannot be higher than current manual "
+                "minutes. Lower the target or raise manual minutes, "
+                "then try again.")
         for name in ("failure_rate", "failure_reduction", "haircut"):
             value = getattr(self, name)
             if not 0 <= value <= 1:
@@ -1311,6 +1314,52 @@ def estimate_drivers(inp: Inputs, workflow: str, text: str,
             "verified": False,
             "note": "Estimate, not company data. Verify with the business.",
         }
+    # Researched/benchmark ranges are estimates, so crossing manual and
+    # target ranges must be repaired, never surfaced as a user error.
+    # Only two explicit overrides can be genuinely contradictory.
+    manual_overridden = "manual_minutes_per_unit" in inp.supplied_fields
+    target_overridden = "target_minutes_per_unit" in inp.supplied_fields
+    range_repairs: list[str] = []
+    if manual_overridden and target_overridden:
+        if inp.target_minutes_per_unit > inp.manual_minutes_per_unit:
+            raise ValueError(
+                "Your target minutes override is higher than your manual "
+                "minutes override. Lower the target or raise manual "
+                "minutes, then try again.")
+    elif target_overridden:
+        # Preserve the user's exact target by lifting the researched
+        # manual range above it (target = at most 90% of manual).
+        floor = (inp.target_minutes_per_unit / 0.9
+                 if inp.target_minutes_per_unit > 0 else 0.0)
+        repaired_manual = tuple(
+            max(value, floor)
+            for value in ranges["manual_minutes_per_unit"])
+        if repaired_manual != ranges["manual_minutes_per_unit"]:
+            ranges["manual_minutes_per_unit"] = repaired_manual
+            estimates["manual_minutes_per_unit"].update(
+                zip(("low", "base", "high"), repaired_manual))
+            note = ("Manual range lifted above the explicit target "
+                    "override so the target stays exact.")
+            estimates["manual_minutes_per_unit"]["rationale"] = (
+                estimates["manual_minutes_per_unit"]["rationale"]
+                + " " + note)[:700]
+            range_repairs.append(note)
+    else:
+        repaired_target = tuple(
+            min(target, manual * 0.9)
+            for target, manual in zip(
+                ranges["target_minutes_per_unit"],
+                ranges["manual_minutes_per_unit"]))
+        if repaired_target != ranges["target_minutes_per_unit"]:
+            ranges["target_minutes_per_unit"] = repaired_target
+            estimates["target_minutes_per_unit"].update(
+                zip(("low", "base", "high"), repaired_target))
+            note = ("Crossing target range clamped to 90% of the "
+                    "corresponding manual-minutes estimate.")
+            estimates["target_minutes_per_unit"]["rationale"] = (
+                estimates["target_minutes_per_unit"]["rationale"]
+                + " " + note)[:700]
+            range_repairs.append(note)
     research_unit = _clean_unit(research.get("unit"))
     if research_unit and workflow in _WORKFLOW_UNITS and \
             research_unit not in _WORKFLOW_UNITS[workflow]:
@@ -1346,9 +1395,23 @@ def estimate_drivers(inp: Inputs, workflow: str, text: str,
             value = float(getattr(inp, name))
             low_inp = replace(low_inp, **{name: value})
             high_inp = replace(high_inp, **{name: value})
-    if low_inp.target_minutes_per_unit > low_inp.manual_minutes_per_unit:
-        low_inp = replace(low_inp, target_minutes_per_unit=
-                          low_inp.manual_minutes_per_unit)
+    # Scenario pairings can still cross (low pairs manual-low with
+    # target-high), so clamp each researched scenario independently.
+    # Explicit target overrides are already preserved above.
+    if not target_overridden:
+        clamped = {}
+        for label, scenario in (("low", low_inp), ("base", base_inp),
+                                ("high", high_inp)):
+            cap = scenario.manual_minutes_per_unit * 0.9
+            if scenario.target_minutes_per_unit > cap:
+                scenario = replace(scenario,
+                                   target_minutes_per_unit=cap)
+                range_repairs.append(
+                    f"{label} scenario target clamped to 90% of its "
+                    "manual minutes.")
+            clamped[label] = scenario
+        low_inp, base_inp, high_inp = (
+            clamped["low"], clamped["base"], clamped["high"])
     report = {
         "method": "Independent estimate: public website/research evidence "
                   "first, workflow benchmark ranges where evidence is "
@@ -1356,7 +1419,7 @@ def estimate_drivers(inp: Inputs, workflow: str, text: str,
                   "rationale; manual inputs only override.",
         "workflow": workflow, "unit": unit,
         "scale_signals": signals, "drivers": estimates,
-        "research_mode": mode,
+        "research_mode": mode, "range_repairs": range_repairs,
     }
     return base_inp, report, {"low": low_inp, "base": base_inp,
                               "high": high_inp}
@@ -2852,6 +2915,7 @@ range. Anything you enter here replaces that estimate in every scenario.</p>
 <label class="check"><input type="checkbox" name="narrative" value="on" checked>
 <span>Add evidence-cited narrative (Gemini Sprites connector first,
 deterministic summary if unavailable)</span></label>
+<p class="hint" id="form-error" role="alert" hidden></p>
 <button class="primary" type="submit" id="submit-btn">Research and build teardown</button>
 <div class="progress" aria-hidden="true"><i></i></div>
 <p class="hint" id="busy-note" hidden>Researching the business, reading
@@ -2878,7 +2942,16 @@ F('sample-logistics').onclick=()=>{clearAll();
  set('brand','Fictional Logistics Co (demo sample)');
  set('notes','FICTIONAL DEMO DATA. Logistics delivery dispatch rider courier. Delivery requests come by WhatsApp and phone. Public reviews mention delay and no rider. Status tracked in a spreadsheet. Manual confirmation for every order. Book now, opening hours.');
  F('brand').focus();};
-F('teardown-form').addEventListener('submit',()=>{
+F('teardown-form').addEventListener('submit',e=>{
+ const manual=F('manual_minutes_per_unit').value;
+ const target=F('target_minutes_per_unit').value;
+ if(manual!==''&&target!==''&&Number(target)>Number(manual)){
+  e.preventDefault();
+  const err=F('form-error');
+  err.textContent='Your target minutes override is higher than your manual minutes override. Lower the target or raise manual minutes, then try again.';
+  err.hidden=false;F('target_minutes_per_unit').focus();return;
+ }
+ F('form-error').hidden=true;
  const b=F('submit-btn');b.disabled=true;
  b.textContent='Researching...';F('busy-note').hidden=false;
  F('teardown-form').classList.add('busy');});
@@ -3260,6 +3333,29 @@ def process_request(data: dict[str, Any], fetcher=None,
     return report
 
 
+def render_error_html(message: str) -> str:
+    """Friendly browser error page; never raw JSON in the web UI."""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Check your inputs - Cost Ops Level 0 Agent</title>
+{_FONT_LINKS}<style>{_PAGE_CSS}</style></head>
+<body><main><section class="card">
+<p class="eyebrow">One small fix</p>
+<h1>Check your inputs</h1>
+<p class="lede">{html.escape(message)}</p>
+<p><a href="/">Go back and try again</a></p>
+</section></main></body></html>"""
+
+
+def _error_response(path: str, exc: Exception) -> tuple[bytes, str, int]:
+    if path == "/teardown":
+        return (render_error_html(str(exc)).encode(),
+                "text/html; charset=utf-8", 400)
+    return (json.dumps({"error": str(exc)}).encode(),
+            "application/json", 400)
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
         self.send_response(status)
@@ -3299,8 +3395,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(b"not found", "text/plain", 404)
         except (ValueError, json.JSONDecodeError) as exc:
-            self._send(json.dumps({"error": str(exc)}).encode(),
-                       "application/json", 400)
+            body, content_type, status = _error_response(self.path, exc)
+            self._send(body, content_type, status)
 
     def log_message(self, *_args: Any) -> None:
         pass
