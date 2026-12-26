@@ -48,6 +48,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field, replace
@@ -1527,6 +1529,28 @@ def _level0_fields(inp: Inputs, pages: list[dict[str, Any]],
     }
 
 
+def _research_unavailable(research: dict[str, Any] | None) -> bool:
+    return bool(research and research.get("unavailable"))
+
+
+def _research_failure_summary(research: dict[str, Any] | None) -> str:
+    failures = (research or {}).get("failures") or []
+    parts = []
+    for f in failures[:6]:
+        if not isinstance(f, dict):
+            continue
+        route = " ".join(x for x in (
+            str(f.get("provider") or ""),
+            str(f.get("research_mode") or "")) if x)
+        parts.append(
+            (route + ": " if route else "")
+            + str(f.get("detail") or f.get("kind") or "failed")
+            + f" ({f.get('status_class', 'unknown')}, "
+              f"{f.get('attempts', 1)} attempt"
+            + ("s" if f.get("attempts", 1) != 1 else "") + ")")
+    return "; ".join(parts)
+
+
 def _refusal_report(inp: Inputs, classification: dict[str, Any],
                     reason: str, missing: list[str],
                     fetch_error: str = "",
@@ -1547,10 +1571,13 @@ def _refusal_report(inp: Inputs, classification: dict[str, Any],
         "Which system is the current source of truth, if any?",
         "Who owns exceptions today, and how are they reported?",
     ]
+    unavailable = _research_unavailable(research)
+    failure_summary = _research_failure_summary(research)
     return {
         "brand": inp.brand,
         "website": inp.website,
         "status": "needs_qualification",
+        "research_unavailable": unavailable,
         "cost_model": None,
         "workflow_type": classification["site_type"],
         "site_classification": classification,
@@ -1560,9 +1587,15 @@ def _refusal_report(inp: Inputs, classification: dict[str, Any],
         "evidence_gaps": (
             ["Website could not be read: " + fetch_error] if fetch_error else []
         ) + (["No public pages were checked."] if not pages else [])
-        + (["Gemini research was unavailable or could not identify an "
-            "operational business from the name alone."]
-           if not (research or {}).get("identified") else []),
+        + ([("Research unavailable: " + failure_summary
+             if failure_summary else
+             "Research unavailable; no research route answered.")
+            + ". Retry in a minute, or add the website/notes so the "
+              "agent can classify from public pages."]
+           if unavailable else
+           ["Gemini research could not identify an operational "
+            "business from the name alone."]
+           if research and not research.get("identified") else []),
         "missing_inputs": [],
         "estimates": None,
         "inputs": asdict(inp),
@@ -1582,10 +1615,15 @@ def _refusal_report(inp: Inputs, classification: dict[str, Any],
         "likely_cost_leaks": [],
         "optimized_workflow": [],
         "assumptions": [
-            "No cost model was built: no operational business with "
-            "repeatable units could be evidenced from the name, website, "
-            "notes or research. The agent estimates drivers only after "
-            "that gate; it does not invent a business to cost.",
+            ("No cost model was built because research was unavailable, "
+             "not because the business was found non-operational. Retry "
+             "research, or supply a website/notes for classification "
+             "from public pages. No domain was guessed."
+             if unavailable else
+             "No cost model was built: no operational business with "
+             "repeatable units could be evidenced from the name, website, "
+             "notes or research. The agent estimates drivers only after "
+             "that gate; it does not invent a business to cost."),
         ],
         "qualification_questions": questions,
         "pilot_plan": [],
@@ -1666,6 +1704,33 @@ def build_report(inp: Inputs, outside_text: str = "",
                       + (" from grounded web sources."
                          if research.get("mode") == "grounded" else
                          " from model knowledge, UNVERIFIED.")}
+    if not classification["operational"] and \
+            _research_unavailable(research) and \
+            classification["site_type"] not in (
+                "personal portfolio", "content / blog"):
+        # A quota/timeout failure is not evidence about the business.
+        # Never dress it up as insufficient evidence, and never guess
+        # a domain to work around it. A supplied website was already
+        # fetched/classified above; if that alone was operational we
+        # would not be here.
+        summary = _research_failure_summary(research)
+        reason = (
+            "Research unavailable right now"
+            + (f" ({summary})" if summary else "")
+            + ". This is a research failure, not a finding that the "
+              "business is non-operational or that evidence is "
+              "insufficient. Please retry in a minute"
+            + (", or check the supplied website"
+               if inp.website and fetch_error else
+               ", or add the official website or a short note so the "
+               "agent can classify from public pages")
+            + ". No domain was guessed.")
+        if inp.website and fetch_error:
+            reason = (f"The website could not be read ({fetch_error}). "
+                      + reason)
+        return _refusal_report(
+            inp, classification, reason, [], fetch_error=fetch_error,
+            pages=pages, outside_text=outside_text, research=research)
     if inp.website and fetch_error and not classification["operational"]:
         return _refusal_report(
             inp, classification,
@@ -1725,8 +1790,12 @@ def build_report(inp: Inputs, outside_text: str = "",
                     "web sources. Treat identification and estimates as "
                     "provisional until checked.")
     elif research.get("mode") in (None, "none"):
-        gaps.append("Gemini research unavailable; estimates use website/"
-                    "notes evidence plus workflow benchmark ranges.")
+        summary = _research_failure_summary(research)
+        gaps.append("Research unavailable"
+                    + (f" ({summary})" if summary else "")
+                    + "; classification and estimates use supplied "
+                      "website/notes evidence plus workflow benchmark "
+                      "ranges. Retry research for competitors/signals.")
     if not extract_competitors(" ".join([inp.notes, outside_text])) and \
             not research.get("competitors"):
         gaps.append("No competitor was returned by research; verify the "
@@ -1922,10 +1991,11 @@ def render_markdown(report: dict[str, Any]) -> str:
                       *[f"- {e}" for e in cls["evidence"]]]
         lines += _evidence_lines(report)
         research = report.get("research") or {}
-        if research.get("summary"):
+        if research.get("summary") or research.get("failures"):
             lines += ["", "## Research",
-                      f"Mode: {research.get('mode')} - {research.get('note', '')}",
-                      research["summary"]]
+                      f"Mode: {research.get('mode')} - {research.get('note', '')}"]
+            if research.get("summary"):
+                lines.append(research["summary"])
         lines += ["", "## Qualification questions",
                   *[f"- {q}" for q in report["qualification_questions"]],
                   "", "## Guardrails",
@@ -2256,17 +2326,113 @@ def deterministic_narrative(report: dict[str, Any]) -> str:
           "with the team before quoting it.")
 
 
+_post_state = threading.local()
+
+
+def _failure(kind: str, *, status: int | None = None,
+             retryable: bool = False, attempts: int = 1,
+             detail: str = "") -> dict[str, Any]:
+    """Safe failure record: status/class only, never body or credential."""
+    return {
+        "kind": kind,
+        "status": status,
+        "status_class": (f"{status // 100}xx" if status else "unknown"),
+        "retryable": retryable,
+        "attempts": attempts,
+        "detail": detail or kind.replace("_", " "),
+    }
+
+
+def _last_post_failure() -> dict[str, Any] | None:
+    return getattr(_post_state, "failure", None)
+
+
+def _retry_backoff(attempt: int, retry_after: str | None = None) -> float:
+    try:
+        base = float(os.environ.get(
+            "COST_OPS_RETRY_BACKOFF_SECONDS", "0.75"))
+    except ValueError:
+        base = 0.75
+    delay = max(0.0, base) * (2 ** (attempt - 1))
+    if retry_after:
+        try:
+            delay = max(delay, min(float(retry_after), 5.0))
+        except ValueError:
+            pass
+    return min(delay, 5.0)
+
+
 def _post_json(url: str, payload: dict[str, Any],
                headers: dict[str, str]) -> dict[str, Any] | None:
-    request = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers},
-        method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
-            return json.loads(response.read().decode("utf-8"))
-    except Exception:
-        return None
+    """POST JSON with retry on transient 429 / 5xx / timeout only.
+
+    Up to 3 attempts with exponential backoff (Retry-After honoured,
+    capped). The last failure is recorded thread-locally as status and
+    status class only: response bodies, headers and credentials are
+    never logged or returned, so a 429 quota body cannot leak anything.
+    """
+    _post_state.failure = None
+    host = urlparse(url).hostname or "unknown-host"
+    for attempt in range(1, 4):
+        request = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", **headers},
+            method="POST")
+        retry_after = None
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+                data = json.loads(response.read().decode("utf-8"))
+            _post_state.failure = None
+            return data
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            retryable = status == 429 or 500 <= status < 600
+            retry_after = exc.headers.get("Retry-After") \
+                if exc.headers else None
+            failure = _failure(
+                "rate_limited" if status == 429 else "http",
+                status=status, retryable=retryable, attempts=attempt,
+                detail=(f"HTTP {status} rate limited" if status == 429
+                        else f"HTTP {status}"))
+            try:
+                exc.close()
+            except Exception:
+                pass
+        except (TimeoutError, socket.timeout):
+            retryable = True
+            failure = _failure("timeout", retryable=True,
+                               attempts=attempt,
+                               detail="request timed out")
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            timed_out = isinstance(reason, (TimeoutError, socket.timeout)) \
+                or "timed out" in str(reason).lower()
+            retryable = timed_out
+            failure = _failure(
+                "timeout" if timed_out else "network",
+                retryable=retryable, attempts=attempt,
+                detail=("request timed out" if timed_out else
+                        f"network error ({type(reason).__name__})"))
+        except Exception as exc:  # invalid JSON, TLS, reset: not retried
+            retryable = False
+            failure = _failure(
+                "invalid_response" if isinstance(
+                    exc, (json.JSONDecodeError, UnicodeDecodeError))
+                else "network",
+                retryable=False, attempts=attempt,
+                detail=f"request failed ({type(exc).__name__})")
+        _post_state.failure = failure
+        will_retry = retryable and attempt < 3
+        print(f"[model] POST {host} failed: {failure['detail']} "
+              f"class={failure['status_class']} attempt={attempt}/3"
+              + (" retrying" if will_retry else ""),
+              file=sys.stderr)
+        if not will_retry:
+            return None
+        delay = _retry_backoff(attempt, retry_after)
+        if delay:
+            time.sleep(delay)
+    return None
 
 
 def deepseek_connector_narrative(report: dict[str, Any],
@@ -2350,14 +2516,16 @@ def _gemini_gateway() -> str:
     ).strip().rstrip("/")
 
 
-def _gemini_generate(prompt: str, *, grounded: bool,
-                     direct: bool = False) -> dict[str, Any] | None:
-    """One Gemini generateContent call, via connector or direct API.
+def _gemini_generate_result(
+        prompt: str, *, grounded: bool, direct: bool = False,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """One Gemini call plus its safe failure record (status/class only).
 
     Connector route (inside a Sprite): gateway attaches the stored
     credential, no header is sent. Direct route (public Machine, where
     sprite.internal does not resolve): GEMINI_API_KEY from the
     environment only, sent as x-goog-api-key, never logged or returned.
+    Transient 429/5xx/timeout retries live in _post_json (3 attempts).
     """
     model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() \
         or "gemini-3.5-flash-lite"
@@ -2369,17 +2537,34 @@ def _gemini_generate(prompt: str, *, grounded: bool,
     if direct:
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if not api_key:
-            return None
-        return _post_json(
+            return None, _failure(
+                "not_configured", detail="direct Gemini key not configured")
+        data = _post_json(
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:generateContent",
             payload, headers={"x-goog-api-key": api_key})
-    gateway = _gemini_gateway()
-    if not gateway or not _valid_gateway_url(gateway, operator_supplied=True):
-        return None
-    return _post_json(
-        f"{gateway}/v1beta/models/{model}:generateContent",
-        payload, headers={})  # gateway attaches connector credential
+    else:
+        gateway = _gemini_gateway()
+        if not gateway or not _valid_gateway_url(
+                gateway, operator_supplied=True):
+            return None, _failure(
+                "not_configured",
+                detail="Sprites Gemini connector gateway not configured")
+        data = _post_json(
+            f"{gateway}/v1beta/models/{model}:generateContent",
+            payload, headers={})  # gateway attaches connector credential
+    if data is not None:
+        return data, None
+    # _post_json records the real failure; a mocked/empty None with no
+    # record is an unknown no-response, not retried further here.
+    return None, _last_post_failure() or _failure(
+        "no_response", detail="no response from research route")
+
+
+def _gemini_generate(prompt: str, *, grounded: bool,
+                     direct: bool = False) -> dict[str, Any] | None:
+    return _gemini_generate_result(
+        prompt, grounded=grounded, direct=direct)[0]
 
 
 def _gemini_text_and_sources(data: dict[str, Any] | None,
@@ -2535,56 +2720,110 @@ def _parse_research(text: str, sources: list[dict[str, str]],
     }
 
 
+def _research_failure_record(failures: list[dict[str, Any]],
+                             note: str = "") -> dict[str, Any]:
+    record = {
+        "mode": "none", "provider": None, "unavailable": True,
+        "identified": None, "operational": None, "workflow_type": "",
+        "unit": "", "website": "", "summary": "", "evidence": [],
+        "competitors": [], "scale_signals": [], "pricing": {},
+        "headcount_signals": {}, "process_observation": {},
+        "review_signals": {}, "estimates": {}, "sources": [],
+        "failures": failures,
+    }
+    summary = _research_failure_summary(record)
+    record["note"] = note or (
+        "Research unavailable"
+        + (f": {summary}" if summary else "")
+        + ". Please retry in a minute, or add the official website/"
+          "notes. This failure says nothing about whether the "
+          "business is operational.")
+    print(f"[research] unavailable: {summary or record['note']}",
+          file=sys.stderr)
+    return record
+
+
 def gemini_research(brand: str, website: str = "",
-                    notes: str = "") -> dict[str, Any] | None:
+                    notes: str = "") -> dict[str, Any]:
     """Research by name: grounded first, knowledge fallback labelled.
 
-    Transports in order: Sprites connector gateway (inside a Sprite),
-    then direct Gemini API when GEMINI_API_KEY is configured (public
-    Machine). Grounded search is tried on every available transport
-    before any knowledge-only call, so a gateway that is unreachable or
-    out of grounding quota does not silently downgrade the research
-    when the direct API could still ground it. Parsing and the
-    grounded / knowledge_unverified labels are identical either way.
+    Routes, as available: direct Gemini API first when GEMINI_API_KEY
+    is configured (public Machine, where sprite.internal cannot
+    resolve and would only burn time failing), then the Sprites
+    connector gateway (inside a Sprite, where no direct key is set).
+    Grounded search is tried on every available route before any
+    knowledge-only call. Transient 429/5xx/timeout failures retry up
+    to 3 attempts with backoff inside _post_json. If every route
+    fails, returns a mode=none record with unavailable=True and safe
+    failure details (provider, grounded/knowledge, HTTP status and
+    class, attempts; never a body or credential) instead of None, so
+    callers can say "research unavailable, retry" rather than
+    mislabelling a quota/timeout failure as insufficient evidence.
     """
     if os.environ.get("COST_OPS_RESEARCH", "").strip().lower() in (
             "off", "0", "false", "no"):
-        return None
+        return _research_failure_record(
+            [_failure("disabled", detail="research disabled by operator")],
+            note="Research is disabled by operator configuration; "
+                 "classification rests on supplied website/notes only.")
     choice = os.environ.get(
         "COST_OPS_MODEL_PROVIDER", "auto").strip().lower() or "auto"
     if choice == "none":
-        return None
+        return _research_failure_record(
+            [_failure("disabled", detail="model provider set to none")],
+            note="Research is disabled by operator configuration; "
+                 "classification rests on supplied website/notes only.")
     transports: list[tuple[str, bool]] = []
-    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector"):
-        transports.append(("sprites-gemini-connector", False))
     if choice in ("auto", "gemini") and \
             os.environ.get("GEMINI_API_KEY", "").strip():
         transports.append(("gemini-direct", True))
+    if choice in ("auto", "sprites-gemini", "sprites_gemini", "connector"):
+        transports.append(("sprites-gemini-connector", False))
+    if choice == "gemini" and not transports:
+        transports.append(("gemini-direct", True))  # records not_configured
     if not transports:
         # e.g. DeepSeek-only preference: no Gemini research route.
         transports.append(("sprites-gemini-connector", False))
     prompt = research_prompt(brand, website, notes)
+    failures: list[dict[str, Any]] = []
     ungrounded_candidate: dict[str, Any] | None = None
     for grounded in (True, False):
         for provider, direct in transports:
-            text, sources = _gemini_text_and_sources(
-                _gemini_generate(prompt, grounded=grounded, direct=direct))
+            data, failure = _gemini_generate_result(
+                prompt, grounded=grounded, direct=direct)
+            text, sources = _gemini_text_and_sources(data)
             if not text:
+                failures.append({
+                    **(failure or _failure(
+                        "empty_response",
+                        detail="research route returned no text")),
+                    "provider": provider,
+                    "research_mode": "grounded" if grounded else "knowledge"})
                 continue
             parsed = _parse_research(
                 text, sources if grounded else [],
                 grounded=grounded, provider=provider)
             if not parsed:
+                failures.append({
+                    **_failure("invalid_response",
+                               detail="research response was not "
+                                      "parseable JSON"),
+                    "provider": provider,
+                    "research_mode": "grounded" if grounded else "knowledge"})
                 continue
             if parsed["mode"] == "grounded" or not grounded:
+                if failures:
+                    parsed["failures"] = failures
                 return parsed
             # Grounded call answered without web sources: keep it as a
             # labelled-unverified candidate, but still give the next
-            # transport its chance to actually ground the research.
+            # route its chance to actually ground the research.
             ungrounded_candidate = ungrounded_candidate or parsed
         if ungrounded_candidate:
+            if failures:
+                ungrounded_candidate["failures"] = failures
             return ungrounded_candidate
-    return None
+    return _research_failure_record(failures)
 
 
 def model_narrative(report: dict[str, Any]) -> dict[str, Any]:
@@ -2635,10 +2874,12 @@ def provider_status() -> dict[str, Any]:
         "deepseek_model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
         "gemini_key_configured": bool(
             os.environ.get("GEMINI_API_KEY", "").strip()),
-        "research": "Gemini google_search grounding via Sprites "
-                    "connector, then direct Gemini API if "
-                    "GEMINI_API_KEY is configured; knowledge fallback "
-                    "labelled unverified; COST_OPS_RESEARCH=off disables",
+        "research": "Gemini google_search grounding, direct API first "
+                    "if GEMINI_API_KEY is configured then Sprites "
+                    "connector; knowledge fallback labelled unverified; "
+                    "transient 429/5xx/timeout retried 3x with backoff; "
+                    "persistent failure returns research unavailable "
+                    "with status class; COST_OPS_RESEARCH=off disables",
         "fallback": "deterministic evidence-cited narrative",
         "note": "Connector credentials stay in the Sprites connector, "
                 "outside this code; gateway calls send no Authorization.",
@@ -3071,11 +3312,18 @@ def render_result_html(report: dict[str, Any]) -> str:
     if report.get("website"):
         parts.append(f"<p class='lede'>{esc(str(report['website']))}</p>")
     parts.append("</section>")
+    research_unavailable = bool(report.get("research_unavailable"))
     badge = ("<span class='badge good'>Modelled estimate</span>" if modelled
+             else "<span class='badge bad'>Research unavailable</span>"
+             if research_unavailable
              else "<span class='badge bad'>Honest refusal</span>")
+    heading = ("Where the money leaks" if modelled
+               else "Research unavailable. Please retry."
+               if research_unavailable
+               else "No cost model. Honest refusal.")
     parts.append(
         f"<section class='card verdict {'modelled' if modelled else 'refused'}'>"
-        f"{badge}<h2>{'Where the money leaks' if modelled else 'No cost model. Honest refusal.'}</h2>"
+        f"{badge}<h2>{heading}</h2>"
         f"<p>{esc(str(report.get('plain_verdict', '')))}</p>"
         f"<p class='hint'>Classification: {esc(str(cls.get('site_type', report.get('workflow_type', 'unknown'))))}"
         f" &middot; Workflow: {esc(str(report.get('workflow_type', '')))}"
@@ -3129,9 +3377,10 @@ def render_result_html(report: dict[str, Any]) -> str:
                     f"<i style='left:{pos}%'></i></span></td>"
                     f"<td>{esc(str(d['basis']))}. {esc(str(d['rationale']))}</td></tr>")
             parts.append("</table></section>")
-    if research.get("summary") or research.get("sources"):
+    if research.get("summary") or research.get("sources") or \
+            research.get("failures"):
         parts.append("<section class='card'><p class='eyebrow'>Independent research</p>"
-                     f"<h2>What Gemini found</h2>"
+                     f"<h2>{'Research unavailable' if research.get('unavailable') else 'What Gemini found'}</h2>"
                      f"<p><span class='badge'>{esc(str(research.get('mode', '')))}</span> "
                      f"{esc(str(research.get('note', '')))}</p>")
         if research.get("summary"):
@@ -3298,8 +3547,11 @@ def process_request(data: dict[str, Any], fetcher=None,
         try:
             research = (researcher or gemini_research)(
                 inp.brand, inp.website, inp.notes)
-        except Exception:
-            research = None
+        except Exception as exc:
+            research = _research_failure_record([{
+                **_failure("exception",
+                           detail=f"research raised {type(exc).__name__}"),
+                "provider": "researcher", "research_mode": "grounded"}])
     if research and not inp.website and research.get("website") \
             and not fetch_opt_out:
         found = str(research["website"]).strip()

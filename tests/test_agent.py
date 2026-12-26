@@ -894,8 +894,10 @@ class NameFirstResearchTests(unittest.TestCase):
         self.assertEqual(direct[0][1]["tools"], [{"google_search": {}}])
         self.assertEqual(direct[0][2],
                          {"x-goog-api-key": "test-key-not-a-real-secret"})
-        # Connector attempt still sends no credential header.
-        self.assertEqual(seen[0][2], {})
+        # Direct route is tried first when a key is configured, so the
+        # unreachable connector gateway is never called at all.
+        self.assertIn("generativelanguage", seen[0][0])
+        self.assertFalse(any("sprite.internal" in s[0] for s in seen))
 
     def test_direct_gemini_knowledge_fallback_labelled_unverified(self):
         import agent
@@ -1185,3 +1187,162 @@ class OutsideInTriangulationTests(unittest.TestCase):
         self.assertTrue(parsed["headcount_signals"]["support_ops_hiring"])
         self.assertEqual(parsed["competitors"][0]["website"],
                          "https://glovo.example")
+
+
+class ResearchFailureTests(unittest.TestCase):
+    """429/timeout must retry, then say research unavailable, retry.
+
+    Regression: Glovo/Chowdeck name-only runs showed Research: none and
+    an insufficient-evidence refusal when Gemini calls had simply
+    failed (grounding quota 429 / transient errors swallowed silently).
+    """
+
+    def _ok_response(self, body):
+        payload = json.dumps({"candidates": [{"content": {"parts": [
+            {"text": json.dumps(body)}]}}]}).encode()
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return payload
+        return Resp()
+
+    def _http_error(self, code):
+        import io
+        import urllib.error
+        return urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com/x", code,
+            "err", {"Retry-After": "0"}, io.BytesIO(b"quota body secret"))
+
+    def test_429_then_success_retries_and_models(self):
+        import agent
+        calls = []
+        body = {"identified": True, "operational": True,
+                "workflow_type": "food", "unit": "order",
+                "summary": "Food delivery platform.", "evidence": [],
+                "competitors": [], "scale_signals": [], "estimates": {}}
+
+        def fake_urlopen(request, timeout=30):
+            calls.append(request.full_url)
+            if len(calls) == 1:
+                raise self._http_error(429)
+            return self._ok_response(body)
+
+        env = {"GEMINI_API_KEY": "test-key-not-a-real-secret",
+               "COST_OPS_RETRY_BACKOFF_SECONDS": "0"}
+        with unittest.mock.patch.object(
+                agent.urllib.request, "urlopen", fake_urlopen), \
+                unittest.mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            research = agent.gemini_research("Chowdeck")
+        # Grounded direct 429 retried once, then succeeded (knowledge
+        # label: grounded call returned no web sources, connector route
+        # also tried for grounding and answered the same way... direct
+        # success must not be lost either way).
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(research["identified"])
+        self.assertEqual(research["workflow_type"], "food")
+        self.assertNotIn("test-key", json.dumps(research))
+        self.assertNotIn("quota body", json.dumps(research))
+
+    def test_persistent_429_says_research_unavailable_retry(self):
+        import agent
+        calls = []
+
+        def fake_urlopen(request, timeout=30):
+            calls.append(request.full_url)
+            raise self._http_error(429)
+
+        env = {"GEMINI_API_KEY": "test-key-not-a-real-secret",
+               "COST_OPS_RETRY_BACKOFF_SECONDS": "0"}
+        with unittest.mock.patch.object(
+                agent.urllib.request, "urlopen", fake_urlopen), \
+                unittest.mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            report = agent.process_request({"brand": "Glovo"})
+        # grounded direct x3, grounded connector x3,
+        # knowledge direct x3, knowledge connector x3
+        self.assertEqual(len(calls), 12)
+        self.assertIsNone(report["cost_model"])
+        self.assertTrue(report["research_unavailable"])
+        self.assertEqual(report["research"]["mode"], "none")
+        failures = report["research"]["failures"]
+        self.assertEqual(len(failures), 4)
+        self.assertTrue(all(f["status"] == 429 for f in failures))
+        self.assertTrue(all(f["status_class"] == "4xx" for f in failures))
+        self.assertTrue(all(f["attempts"] == 3 for f in failures))
+        self.assertEqual(
+            {(f["provider"], f["research_mode"]) for f in failures},
+            {("gemini-direct", "grounded"),
+             ("sprites-gemini-connector", "grounded"),
+             ("gemini-direct", "knowledge"),
+             ("sprites-gemini-connector", "knowledge")})
+        verdict = report["plain_verdict"]
+        self.assertIn("Research unavailable", verdict)
+        self.assertIn("retry", verdict.lower())
+        self.assertIn("not a finding", verdict)
+        self.assertNotIn("insufficient evidence to model", verdict)
+        self.assertNotIn("Not enough evidence", verdict)
+        page = agent.render_result_html(report)
+        self.assertIn("Research unavailable. Please retry.", page)
+        self.assertNotIn("No cost model. Honest refusal.", page)
+        md = render_markdown(report)
+        self.assertIn("Research unavailable", md)
+        self.assertIn("HTTP 429", md)
+        blob = json.dumps(report)
+        self.assertNotIn("test-key", blob)
+        self.assertNotIn("quota body", blob)
+
+    def test_timeout_retried_then_knowledge_success(self):
+        import agent
+        calls = []
+        body = {"identified": True, "operational": True,
+                "workflow_type": "food", "summary": "Food delivery."}
+
+        def fake_post(url, payload, headers):
+            calls.append((url, "tools" in payload))
+            if "tools" in payload:
+                # Simulate _post_json exhausting timeout retries.
+                agent._post_state.failure = agent._failure(
+                    "timeout", retryable=True, attempts=3,
+                    detail="request timed out")
+                return None
+            return {"candidates": [{"content": {"parts": [
+                {"text": json.dumps(body)}]}}]}
+
+        with unittest.mock.patch.object(agent, "_post_json", fake_post), \
+                unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COST_OPS_RESEARCH", None)
+            os.environ.pop("COST_OPS_MODEL_PROVIDER", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            research = agent.gemini_research("Glovo")
+        self.assertEqual(research["mode"], "knowledge_unverified")
+        self.assertTrue(research["identified"])
+        self.assertEqual(research["failures"][0]["kind"], "timeout")
+        self.assertEqual(research["failures"][0]["attempts"], 3)
+
+    def test_supplied_website_classifies_despite_research_failure(self):
+        import agent
+        failure = agent._research_failure_record([{
+            **agent._failure("rate_limited", status=429, retryable=True,
+                             attempts=3,
+                             detail="HTTP 429 rate limited"),
+            "provider": "gemini-direct", "research_mode": "grounded"}])
+        report = agent.process_request(
+            {"brand": "Chowdeck", "website": "https://chowdeck.example"},
+            fetcher=lambda url: (
+                "Food restaurant menu order now delivery rider "
+                "customers opening hours checkout"),
+            researcher=lambda *a: failure)
+        self.assertEqual(report["status"], "modelled")
+        self.assertEqual(report["workflow_type"], "food")
+        self.assertTrue(any("Research unavailable" in g
+                            and "429" in g
+                            for g in report["evidence_gaps"]))
