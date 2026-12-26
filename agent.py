@@ -226,8 +226,11 @@ WORKFLOW_TEMPLATES: dict[str, dict[str, Any]] = {
                       "Client proposal queue beside the applicant queue"],
     },
     "salon": {
-        "keywords": ("salon", "barber", "beauty", "spa", "hair", "nails",
-                     "booking", "appointment"),
+        # Salon needs salon evidence itself. Bare beauty/hair/booking/
+        # appointment appear all over media and retail pages and must
+        # never classify a publisher as a salon.
+        "keywords": ("salon", "barber", "barbershop", "beauty salon",
+                     "hair salon", "nail salon", "spa"),
         "stages": ["Enquiry received", "Service and price confirmed",
                    "Slot booked", "Reminder sent", "Service delivered",
                    "Payment taken", "Follow-up and rebooking"],
@@ -267,6 +270,62 @@ WORKFLOW_TEMPLATES: dict[str, dict[str, Any]] = {
                       "Live menu availability",
                       "Refund reason codes and daily cost report"],
     },
+    "media": {
+        "keywords": ("digital media", "media company", "media platform",
+                     "newsroom", "editorial", "publisher", "publishing",
+                     "advertising", "ad campaign", "advertiser"),
+        "stages": ["Story or campaign brief received",
+                   "Editorial or ad-ops assignment",
+                   "Draft, assets and approvals checked",
+                   "Published or campaign launched",
+                   "Audience and advertiser reporting",
+                   "Correction, takedown or make-good handled"],
+        "leaks": ["Editorial and ad-ops handoffs scattered across chat and email",
+                  "Approvals and asset checks repeated by hand",
+                  "Corrections and advertiser make-goods found late",
+                  "Campaign reporting rebuilt manually each cycle"],
+        "optimized": ["One editorial/ad-ops intake queue with owner and deadline",
+                      "Approval checklist for assets, rights and brand safety",
+                      "Correction and make-good exception desk",
+                      "Advertiser reporting from one source of truth"],
+    },
+    "fintech": {
+        "keywords": ("fintech", "payments", "payment platform", "banking",
+                     "wallet", "lending", "transactions"),
+        "stages": ["Transaction or application received", "KYC and risk checks",
+                   "Processed or approved", "Customer notified",
+                   "Dispute, reversal or failed transaction handled"],
+        "leaks": ["Failed transactions and disputes handled by hand",
+                  "KYC exceptions scattered across channels",
+                  "Reconciliation breaks found late"],
+        "optimized": ["One transaction exception queue ranked by value and age",
+                      "KYC checklist with duplicate detection",
+                      "Daily reconciliation break report with owner"]},
+    "health": {
+        "keywords": ("hospital", "clinic", "healthcare", "medical centre",
+                     "medical center", "diagnostics", "pharmacy"),
+        "stages": ["Patient request received", "Triage and slot confirmed",
+                   "Visit or test completed", "Results delivered",
+                   "Follow-up, billing or complaint handled"],
+        "leaks": ["Appointment and results chasing by phone/chat",
+                  "No-shows and late results with no exception list",
+                  "Billing queries reconciled by hand"],
+        "optimized": ["One patient intake queue with triage fields",
+                      "Results and no-show exception desk",
+                      "Reminder and follow-up prompts, staff approved"]},
+    "education": {
+        "keywords": ("school", "academy", "university", "training centre",
+                     "training center", "e-learning", "online courses",
+                     "students"),
+        "stages": ["Enquiry or application received", "Eligibility checked",
+                   "Enrolled and onboarded", "Learning support delivered",
+                   "Completion, billing or complaint handled"],
+        "leaks": ["Admissions enquiries split across channels",
+                  "Incomplete applications chased by hand",
+                  "Student support status in chat and memory"],
+        "optimized": ["One admissions intake queue with required fields",
+                      "Incomplete-application exception list",
+                      "Student status updates from one source of truth"]},
 }
 
 GENERIC = {
@@ -383,7 +442,8 @@ def classify_site(text: str, brand: str = "", website: str = "") -> dict[str, An
                 "word_count": word_count,
                 "reason": "The site presents a person and their work, not a "
                           "repeatable business operation with units to cost."}
-    if len(content_hits) >= 2 and len(best_hits) < 2 and not transaction_hits:
+    if len(content_hits) >= 2 and len(best_hits) < 2 \
+            and not transaction_hits and best_workflow != "media":
         return {"site_type": "content / blog", "operational": False,
                 "evidence": content_hits,
                 "workflow_scores": {k: len(v) for k, v in workflow_scores.items()},
@@ -578,6 +638,30 @@ def extract_competitors(text: str) -> list[dict[str, str]]:
     return found[:8]
 
 
+_WORKFLOW_ALIASES = {
+    "digital media": "media", "media/content": "media",
+    "content/media": "media", "publishing": "media",
+    "news media": "media", "news": "media", "advertising": "media",
+    "food delivery": "food", "restaurant": "food",
+    "e-commerce": "ecommerce", "e commerce": "ecommerce",
+    "generic": "generic operations", "operations": "generic operations",
+    "financial services": "fintech", "payments": "fintech",
+    "healthcare": "health", "medical": "health",
+    "edtech": "education", "training": "education",
+}
+
+
+def _normalize_workflow(value: Any) -> str:
+    name = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    return _WORKFLOW_ALIASES.get(name, name)
+
+
+def _clean_unit(value: Any) -> str:
+    unit = re.sub(r"[^a-z0-9 /-]", "", str(value or "").strip().lower())
+    unit = re.sub(r"\s+", " ", unit).strip(" /-")
+    return unit[:40] if unit and len(unit.split()) <= 3 else ""
+
+
 # ---------------------------------------------------------------------------
 # Independent estimation: ranges with rationale, never company data
 # ---------------------------------------------------------------------------
@@ -622,6 +706,36 @@ ESTIMATE_BENCHMARKS: dict[str, dict[str, tuple[float, float, float]]] = {
         "wage_per_hour": (1200, 2000, 3500),
         "failure_rate": (0.03, 0.06, 0.12),
         "cost_per_failure": (800, 1500, 3000)},
+    "media": {
+        # Unit is an article (or ad campaign when research says so):
+        # editorial/ad-ops handling minutes, not salon booking minutes.
+        "volume_per_day": (20, 60, 150),
+        "manual_minutes_per_unit": (25, 45, 90),
+        "target_minutes_per_unit": (15, 25, 50),
+        "wage_per_hour": (2500, 4000, 6500),
+        "failure_rate": (0.05, 0.10, 0.20),
+        "cost_per_failure": (2000, 5000, 15000)},
+    "fintech": {
+        "volume_per_day": (100, 500, 2000),
+        "manual_minutes_per_unit": (3, 6, 12),
+        "target_minutes_per_unit": (1.5, 3, 6),
+        "wage_per_hour": (2500, 4000, 6500),
+        "failure_rate": (0.02, 0.05, 0.12),
+        "cost_per_failure": (1000, 3000, 10000)},
+    "health": {
+        "volume_per_day": (20, 80, 250),
+        "manual_minutes_per_unit": (6, 12, 25),
+        "target_minutes_per_unit": (3, 6, 12),
+        "wage_per_hour": (2000, 3500, 6000),
+        "failure_rate": (0.04, 0.09, 0.18),
+        "cost_per_failure": (1500, 4000, 12000)},
+    "education": {
+        "volume_per_day": (10, 50, 200),
+        "manual_minutes_per_unit": (6, 12, 25),
+        "target_minutes_per_unit": (3, 6, 12),
+        "wage_per_hour": (1800, 3000, 5000),
+        "failure_rate": (0.05, 0.12, 0.25),
+        "cost_per_failure": (1000, 3000, 8000)},
     "generic operations": {
         "volume_per_day": (10, 50, 200),
         "manual_minutes_per_unit": (5, 9, 15),
@@ -632,7 +746,10 @@ ESTIMATE_BENCHMARKS: dict[str, dict[str, tuple[float, float, float]]] = {
 }
 _WORKFLOW_UNIT = {"logistics": "order", "recruitment": "applicant",
                   "salon": "booking", "ecommerce": "order",
-                  "food": "order", "generic operations": "request"}
+                  "food": "order", "media": "article",
+                  "fintech": "transaction", "health": "patient visit",
+                  "education": "student application",
+                  "generic operations": "request"}
 _ESTIMATE_RATIONALE = {
     "volume_per_day": "Daily repeatable units. Sized from public scale "
                       "signals when found, otherwise the workflow "
@@ -649,6 +766,37 @@ _ESTIMATE_RATIONALE = {
                     "delays, duplicates, no-shows, refunds, failed units.",
     "cost_per_failure": "Blended cost of one failure: rework time, "
                         "refund/rescue cost and lost-customer risk.",
+}
+_WORKFLOW_UNITS = {
+    "logistics": {"order", "delivery", "shipment", "parcel"},
+    "recruitment": {"applicant", "candidate", "application"},
+    "salon": {"booking", "appointment"},
+    "ecommerce": {"order"},
+    "food": {"order", "meal"},
+    "media": {"article", "ad campaign", "campaign", "story", "video", "post"},
+    "fintech": {"transaction", "application", "account"},
+    "health": {"patient visit", "appointment", "test", "patient"},
+    "education": {"student application", "application", "enrolment",
+                  "enrollment", "student"},
+}
+_WORKFLOW_RATIONALE = {
+    "media": {
+        "volume_per_day": "Articles (or ad campaigns) published/launched "
+                          "per day across desks and channels.",
+        "manual_minutes_per_unit": "Editorial and ad-ops handling minutes "
+                                   "per unit: assignment, asset and rights "
+                                   "checks, approvals, publishing, reporting. "
+                                   "Excludes original reporting/writing time.",
+        "target_minutes_per_unit": "Pilot target after one editorial/ad-ops "
+                                   "queue and approval checklist remove "
+                                   "repeat checking and chasing.",
+        "wage_per_hour": "Fully loaded hourly cost of editorial/ad-ops "
+                         "staff doing this handling.",
+        "failure_rate": "Share of units needing correction, takedown, "
+                        "rework or advertiser make-good handling.",
+        "cost_per_failure": "Blended cost of one failure: correction and "
+                            "make-good time, missed ad slot, advertiser "
+                            "credit and trust risk."},
 }
 _ESTIMATE_CAPS = {
     "volume_per_day": (0.1, 1_000_000), "manual_minutes_per_unit": (0.1, 480),
@@ -715,13 +863,17 @@ def estimate_drivers(inp: Inputs, workflow: str, text: str,
         [text, str(research.get("summary", "")),
          " ".join(str(s) for s in research.get("scale_signals") or [])]))
     research_estimates = research.get("estimates") or {}
+    research_workflow = _normalize_workflow(research.get("workflow_type"))
+    if research_workflow and research_workflow != workflow:
+        research_estimates = {}  # never blend another type's drivers
     mode = research.get("mode", "none")
     estimates: dict[str, Any] = {}
     ranges: dict[str, tuple[float, float, float]] = {}
     for name in REQUIRED_COST_INPUTS:
         low, base, high = bench[name]
         basis = f"{workflow} workflow benchmark range"
-        rationale = _ESTIMATE_RATIONALE[name]
+        rationale = _WORKFLOW_RATIONALE.get(workflow, {}).get(
+            name, _ESTIMATE_RATIONALE[name])
         candidate = research_estimates.get(name)
         candidate_range = _valid_range(
             candidate.get("range", candidate) if isinstance(candidate, dict)
@@ -756,8 +908,12 @@ def estimate_drivers(inp: Inputs, workflow: str, text: str,
             "verified": False,
             "note": "Estimate, not company data. Verify with the business.",
         }
+    research_unit = _clean_unit(research.get("unit"))
+    if research_unit and workflow in _WORKFLOW_UNITS and \
+            research_unit not in _WORKFLOW_UNITS[workflow]:
+        research_unit = ""  # e.g. media + booking: discard, use article
     unit = inp.unit if "unit" in inp.supplied_fields else \
-        _WORKFLOW_UNIT.get(workflow, inp.unit)
+        research_unit or _WORKFLOW_UNIT.get(workflow, inp.unit)
     base_inp = replace(
         inp, unit=unit,
         **{name: ranges[name][1] for name in REQUIRED_COST_INPUTS})
@@ -820,7 +976,7 @@ REQUIRED_COST_INPUTS = ("volume_per_day", "manual_minutes_per_unit",
                         "target_minutes_per_unit", "wage_per_hour",
                         "failure_rate", "cost_per_failure")
 _INPUT_QUESTIONS = {
-    "volume_per_day": "How many units (orders/bookings/applicants) per day, split by channel?",
+    "volume_per_day": "How many repeatable units per day, split by channel?",
     "manual_minutes_per_unit": "How many staff minutes does one unit take today, end to end?",
     "target_minutes_per_unit": "What minutes-per-unit target should the pilot aim for?",
     "wage_per_hour": "What is the fully-loaded staff cost per hour?",
@@ -964,16 +1120,44 @@ def build_report(inp: Inputs, outside_text: str = "",
     classification = classify_site(
         " ".join([inp.notes, outside_text, research_text]),
         inp.brand, inp.website)
-    # Research can identify an operation the keyword classifier missed.
-    research_workflow = str(research.get("workflow_type") or "").lower()
-    if (not classification["operational"]
+    # Research identity/workflow/unit is the single source of truth.
+    # Keyword classification is only fallback/conflict check: on
+    # conflict trust identified research, never blend drivers/unit
+    # from the keyword type (Pulse media != salon bookings).
+    research_workflow = _normalize_workflow(research.get("workflow_type"))
+    keyword_type = classification["site_type"]
+    classification_conflict = ""
+    if research.get("identified") and research_workflow in WORKFLOW_TEMPLATES:
+        if keyword_type not in (research_workflow,
+                                "unknown / insufficient evidence"):
+            classification_conflict = (
+                f"Keyword classification suggested '{keyword_type}' but "
+                f"identified research says '{research_workflow}'; "
+                "research was trusted and no drivers/unit were blended "
+                "from the keyword type.")
+        classification = {
+            **classification, "site_type": research_workflow,
+            "operational": True,
+            "reason": "Gemini research identified an operational "
+                      f"{research_workflow} business"
+                      + (" from grounded web sources."
+                         if research.get("mode") == "grounded" else
+                         " from model knowledge, UNVERIFIED.")}
+    elif research.get("identified") and research_workflow in (
+            "personal portfolio", "content / blog"):
+        classification = {
+            **classification, "site_type": research_workflow,
+            "operational": False,
+            "reason": "Gemini research identified this as "
+                      f"{research_workflow}, not an operational business "
+                      "with repeatable units to cost."}
+    elif (not classification["operational"]
             and classification["site_type"] not in
             ("personal portfolio", "content / blog")
             and research.get("identified") and research.get("operational")):
-        site_type = research_workflow if research_workflow in \
-            WORKFLOW_TEMPLATES else "operational business"
         classification = {
-            **classification, "site_type": site_type, "operational": True,
+            **classification, "site_type": "operational business",
+            "operational": True,
             "reason": "Gemini research identified an operational business"
                       + (" from grounded web sources."
                          if research.get("mode") == "grounded" else
@@ -992,13 +1176,13 @@ def build_report(inp: Inputs, outside_text: str = "",
                                fetch_error=fetch_error, pages=pages,
                                outside_text=outside_text, research=research)
 
-    workflow_name, template = detect_workflow(combined)
-    if classification["site_type"] in WORKFLOW_TEMPLATES:
-        workflow_name = classification["site_type"]
-        template = WORKFLOW_TEMPLATES[workflow_name]
-    elif research_workflow in WORKFLOW_TEMPLATES:
+    if research.get("identified") and research_workflow in WORKFLOW_TEMPLATES:
         workflow_name = research_workflow
-        template = WORKFLOW_TEMPLATES[workflow_name]
+    elif classification["site_type"] in WORKFLOW_TEMPLATES:
+        workflow_name = classification["site_type"]
+    else:
+        workflow_name, _ = detect_workflow(combined)
+    template = WORKFLOW_TEMPLATES.get(workflow_name, GENERIC)
     base_inp, estimates, scenario_inputs = estimate_drivers(
         inp, workflow_name, combined, research)
     scenarios = {label: asdict(build_cost_model(s_inp))
@@ -1022,6 +1206,8 @@ def build_report(inp: Inputs, outside_text: str = "",
                 f"{fmt.format(d['base'])}, high {fmt.format(d['high'])}. "
                 f"Basis: {d['basis']}. {d['rationale']}")
     gaps = []
+    if classification_conflict:
+        gaps.append(classification_conflict)
     if fetch_error:
         gaps.append("Supplied website could not be read: " + fetch_error)
     if not pages:
@@ -1108,7 +1294,7 @@ def build_report(inp: Inputs, outside_text: str = "",
             "Days 8-11: exception desk. Auto-flag anything waiting past "
             "the agreed limit, ranked by age and value, human approves "
             "every customer message.",
-            "Days 12-14: measure minutes per unit, failure rate and "
+            f"Days 12-14: measure minutes per {base_inp.unit}, failure rate and "
             "exception age against the baseline. Report low/base/high "
             "and haircut figures side by side.",
             "Kill rule: if confirmed volume or failure cost makes "
@@ -1441,7 +1627,7 @@ def narrative_prompt(report: dict[str, Any]) -> str:
 
 _MONEY_CLAIM = re.compile(
     r"(₦|\$|£|€|\bNGN\b|\bUSD\b)\s?[\d,]+|"
-    r"[\d,]+(\.\d+)?\s*(per\s+(order|unit|booking|applicant|enquiry|ticket)"
+    r"[\d,]+(\.\d+)?\s*(per\s+(order|unit|booking|applicant|enquiry|ticket|article|campaign|transaction|visit|application)"
     r"|/ ?(order|unit|month|day))|"
     r"\bsav(e|es|ing|ings)\b[^.]{0,40}[\d,]", re.I)
 
@@ -1641,9 +1827,14 @@ def research_prompt(brand: str, website: str = "", notes: str = "") -> str:
         "teardown. Return ONLY a JSON object, no markdown fences, with "
         "keys: identified (bool: you can identify a real business by "
         "this name), operational (bool: repeatable units like orders, "
-        "bookings or applications), workflow_type (one of logistics, "
-        "recruitment, salon, ecommerce, food, generic operations, "
-        "personal portfolio, content / blog), website (official URL or "
+        "articles, transactions, patient visits or applications; a "
+        "digital media publisher IS operational, unit article or ad "
+        "campaign), workflow_type (one of logistics, recruitment, salon, "
+        "ecommerce, food, media, fintech, health, education, generic "
+        "operations, personal portfolio, content / blog), unit (the "
+        "repeatable unit for THIS business only, e.g. order, article, "
+        "ad campaign, transaction, patient visit, student application, "
+        "booking), website (official URL or "
         "empty string), summary (2-3 sentences: what it does, where, "
         "channels, scale), evidence (list of {snippet, source} public "
         "facts), competitors (list of {name, source}, only if evidenced), "
@@ -1655,6 +1846,9 @@ def research_prompt(brand: str, website: str = "", notes: str = "") -> str:
         "Wage and cost_per_failure in NGN unless evidence says otherwise. "
         "Estimates must be honest wide ranges for a Nigerian operator of "
         "this type and scale, with rationale citing the scale evidence. "
+        "workflow_type, unit and estimates must all describe the same "
+        "business type; never use salon/booking drivers for a media, "
+        "fintech, health or education business, or vice versa. "
         "If this is a personal portfolio, blog, or you cannot identify "
         "an operational business, set identified/operational honestly "
         "and leave estimates empty. Never invent a website URL.\n"
@@ -1683,7 +1877,8 @@ def _parse_research(text: str, sources: list[dict[str, str]],
         "provider": provider,
         "identified": bool(data.get("identified")),
         "operational": bool(data.get("operational")),
-        "workflow_type": str(data.get("workflow_type") or ""),
+        "workflow_type": _normalize_workflow(data.get("workflow_type")),
+        "unit": _clean_unit(data.get("unit")),
         "website": str(data.get("website") or "").strip(),
         "summary": str(data.get("summary") or "")[:1200],
         "evidence": data.get("evidence") or [],
@@ -2029,7 +2224,7 @@ clearly fictional and works even if research is unavailable.</p>
 range. Anything you enter here replaces that estimate in every scenario.</p>
 <div class="grid">
 <div><label for="unit">Unit</label>
-<input id="unit" name="unit" placeholder="order / booking / applicant"></div>
+<input id="unit" name="unit" placeholder="order / article / transaction / booking"></div>
 <div><label for="volume_per_day">Volume per day</label>
 <input id="volume_per_day" name="volume_per_day" type="number" step="any" placeholder="estimated if blank"></div>
 <div><label for="manual_minutes_per_unit">Manual minutes per unit today</label>

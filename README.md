@@ -8,6 +8,7 @@ This is the Level 0 method an operations specialist uses before asking a busines
 
 ## Why it is honest by design
 
+- Research identity, workflow type and unit are the single source of truth (logistics, recruitment, salon, ecommerce, food, media, fintech, health, education, generic). Keyword site classification is only a fallback/conflict check: on conflict the agent trusts identified research and never blends drivers or unit from another type, so a digital media publisher gets cost per article/ad campaign with editorial/ad-ops drivers, never salon cost per booking.
 - Estimates are ranges, not fake precision. Every driver shows low/base/high, its basis (grounded research, public scale signal, workflow benchmark, or manual override) and its rationale.
 - Low/base/high are stress scenarios: all drivers move together, so the saving range is wide on purpose.
 - A 50 percent haircut is applied to gross saving in every scenario before any headline number.

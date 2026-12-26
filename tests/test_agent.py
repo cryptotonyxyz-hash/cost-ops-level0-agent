@@ -780,3 +780,110 @@ class PremiumUiTests(unittest.TestCase):
                        "What Gemini found", "Workflow inference",
                        "14-day pilot plan", "Bricolage"):
             self.assertIn(needle, page)
+
+
+class ConsistencyGuardTests(unittest.TestCase):
+    """Research type/unit is truth; keyword type never blends drivers."""
+
+    def _research(self, workflow, unit, summary):
+        return {"mode": "grounded", "provider": "gemini-direct",
+                "identified": True, "operational": True,
+                "workflow_type": workflow, "unit": unit, "website": "",
+                "summary": summary, "evidence": [], "competitors": [],
+                "scale_signals": [], "estimates": {},
+                "sources": [{"url": "https://source.example/x",
+                             "title": "Source"}], "note": "Grounded."}
+
+    def test_pulse_nigeria_media_not_salon_booking(self):
+        from agent import process_request, render_markdown
+        # Site text full of salon bait: beauty, hair, booking, spa.
+        bait = ("Beauty hair booking appointment spa nails salon "
+                "latest posts articles subscribe newsletter advertising "
+                "digital media editorial publisher")
+        report = process_request(
+            {"brand": "Pulse Nigeria", "website": "https://pulse.example"},
+            fetcher=lambda url: bait,
+            researcher=lambda *a: self._research(
+                "digital media", "article",
+                "Pulse Nigeria is a digital media platform publishing "
+                "articles and advertising campaigns."))
+        self.assertEqual(report["status"], "modelled")
+        self.assertEqual(report["workflow_type"], "media")
+        self.assertEqual(report["inputs"]["unit"], "article")
+        self.assertEqual(report["estimates"]["workflow"], "media")
+        self.assertEqual(report["estimates"]["unit"], "article")
+        drivers = report["estimates"]["drivers"]
+        # Media benchmark, not salon (salon base volume 15, minutes 7).
+        self.assertEqual(drivers["volume_per_day"]["base"], 60)
+        self.assertEqual(drivers["manual_minutes_per_unit"]["base"], 45)
+        self.assertIn("media workflow benchmark",
+                      drivers["volume_per_day"]["basis"])
+        self.assertIn("Editorial", drivers["manual_minutes_per_unit"]
+                      ["rationale"])
+        md = render_markdown(report)
+        self.assertIn("per article", md)
+        self.assertNotIn("per booking", md)
+        self.assertEqual(report["site_classification"]["site_type"],
+                         "media")
+
+    def test_media_wrong_unit_from_research_discarded(self):
+        from agent import process_request
+        report = process_request(
+            {"brand": "Pulse Nigeria"},
+            researcher=lambda *a: self._research(
+                "media", "booking", "Digital media publisher."))
+        self.assertEqual(report["inputs"]["unit"], "article")
+
+    def test_cross_type_research_wins_over_keyword_bait(self):
+        from agent import process_request
+        bait = ("salon barber spa beauty salon hair salon booking "
+                "restaurant food menu kitchen meal order now customers")
+        cases = [
+            ("logistics", "order", "Logistics delivery company."),
+            ("salon", "booking", "A salon taking bookings."),
+            ("recruitment", "applicant", "Recruitment agency."),
+            ("ecommerce", "order", "Ecommerce store."),
+            ("food", "order", "Food delivery platform."),
+            ("media", "ad campaign", "Digital media publisher."),
+            ("fintech", "transaction", "Fintech payments platform."),
+            ("health", "patient visit", "Hospital and clinic group."),
+            ("education", "student application", "Education academy."),
+        ]
+        for workflow, unit, summary in cases:
+            with self.subTest(workflow=workflow):
+                report = process_request(
+                    {"brand": f"Example {workflow}",
+                     "website": "https://example.example"},
+                    fetcher=lambda url: bait,
+                    researcher=lambda *a, w=workflow, u=unit, s=summary:
+                        self._research(w, u, s))
+                self.assertEqual(report["workflow_type"], workflow)
+                self.assertEqual(report["inputs"]["unit"], unit)
+                self.assertEqual(report["estimates"]["workflow"], workflow)
+                self.assertIn(f"{workflow} workflow benchmark",
+                              report["estimates"]["drivers"]
+                              ["volume_per_day"]["basis"])
+
+    def test_research_portfolio_refuses_despite_salon_bait(self):
+        from agent import process_request
+        report = process_request(
+            {"brand": "Someone", "website": "https://someone.example"},
+            fetcher=lambda url: "salon barber spa booking order now",
+            researcher=lambda *a: {
+                **self._research("personal portfolio", "",
+                                 "A personal portfolio."),
+                "operational": False})
+        self.assertIsNone(report["cost_model"])
+        self.assertEqual(report["workflow_type"], "personal portfolio")
+
+    def test_mismatched_research_estimates_never_blend(self):
+        import agent
+        inp = agent.Inputs(brand="Pulse Nigeria")
+        _, estimates, _ = agent.estimate_drivers(
+            inp, "media", "digital media",
+            {"mode": "grounded", "workflow_type": "salon",
+             "unit": "booking",
+             "estimates": {"volume_per_day": {"range": [5, 15, 40],
+                                              "rationale": "salon"}}})
+        self.assertEqual(estimates["unit"], "article")
+        self.assertEqual(estimates["drivers"]["volume_per_day"]["base"], 60)
