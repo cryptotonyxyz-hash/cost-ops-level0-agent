@@ -1440,6 +1440,133 @@ def money(value: float, currency: str) -> str:
     return f"{currency.upper()} {value:,.2f}"
 
 
+def money_compact(value: float, currency: str) -> str:
+    """Card/bar label: ₦22.1m, not ₦22,100,000.00 overflowing its card.
+
+    Exact figures stay available via money() (title attribute in the UI,
+    full markdown report); this only shortens the display label. Small
+    per-unit figures keep full precision.
+    """
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return money(0.0, currency)
+    if amount != amount or amount in (float("inf"), float("-inf")) \
+            or abs(amount) < 100_000:
+        return money(amount, currency)
+    symbol = {"NGN": "₦", "USD": "$", "GBP": "£", "EUR": "€"}.get(
+        currency.upper(), "")
+    prefix = symbol or currency.upper() + " "
+    sign = "-" if amount < 0 else ""
+    scaled = abs(amount)
+    suffix = ""
+    for divisor, label in ((1_000_000_000, "bn"), (1_000_000, "m"),
+                           (1_000, "k")):
+        if scaled >= divisor:
+            scaled, suffix = scaled / divisor, label
+            break
+    # 999,999 must read ₦1m, never ₦1000k.
+    if scaled >= 999.995 and suffix == "k":
+        scaled, suffix = scaled / 1000, "m"
+    elif scaled >= 999.995 and suffix == "m":
+        scaled, suffix = scaled / 1000, "bn"
+    text = f"{scaled:.2f}".rstrip("0").rstrip(".")
+    return f"{sign}{prefix}{text}{suffix}"
+
+
+def volume_sanity(workflow: str, estimates: dict[str, Any],
+                  scenarios: dict[str, Any],
+                  signals: dict[str, Any], unit: str,
+                  currency: str) -> dict[str, Any]:
+    """Warn when estimated volume makes the monthly headline implausible.
+
+    A huge monthly saving is usually a volume/geography error (global
+    volume pitched as local, or a stress high treated as real), not a
+    bigger opportunity. Warns only; never rewrites the maths, same rule
+    as revenue_sanity.
+    """
+    drivers = (estimates or {}).get("drivers") or {}
+    volume = drivers.get("volume_per_day") or {}
+    low_v = float(volume.get("low") or 0)
+    base_v = float(volume.get("base") or 0)
+    high_v = float(volume.get("high") or 0)
+    overridden = bool(volume.get("overridden"))
+    bench = ESTIMATE_BENCHMARKS.get(
+        workflow, ESTIMATE_BENCHMARKS["generic operations"])
+    bench_low, bench_base, bench_high = bench["volume_per_day"]
+    scale = (signals or {}).get("scale") or {}
+    detected = scale.get("detected") or {}
+    corroborated = bool(scale.get("signals")) or any(
+        isinstance(v, (int, float)) for v in detected.values())
+    monthly = {label: float((scenarios.get(label) or {}).get(
+        "conservative_monthly_saving") or 0)
+        for label in ("low", "base", "high")}
+    spread = (monthly["high"] / monthly["low"]
+              if monthly["low"] > 0 and monthly["high"] > 0 else None)
+    warnings: list[str] = []
+    if not overridden and base_v > bench_high * 3:
+        warnings.append(
+            f"Base volume {base_v:,.0f} {unit}s/day is "
+            f"{base_v / bench_high:.0f}x the {workflow} benchmark high "
+            f"({bench_high:,.0f}/day). Check the geography/scope: this "
+            "looks like global or multi-city volume, and the monthly "
+            "saving scales with it. Verify local volume before quoting "
+            f"{money_compact(monthly['base'], currency)}/month.")
+    elif not overridden and base_v > bench_high and not corroborated:
+        warnings.append(
+            f"Base volume {base_v:,.0f} {unit}s/day exceeds the "
+            f"{workflow} benchmark high ({bench_high:,.0f}/day) with no "
+            "scale signal (locations, staff, riders, stated volume) "
+            "corroborating it. Treat the monthly saving as unproven "
+            "until volume is confirmed.")
+    if not overridden and high_v > bench_high * 10:
+        warnings.append(
+            f"High-scenario volume {high_v:,.0f} {unit}s/day is "
+            f"{high_v / bench_high:.0f}x the benchmark high; the high "
+            f"monthly figure ({money_compact(monthly['high'], currency)}) "
+            "is a stress bound, not a quotable saving.")
+    # Volume must also fit the physical footprint when one was detected.
+    for key, cap, noun in (("locations", 1000, "location"),
+                           ("riders", 60, "rider"),
+                           ("employees", 250, "employee")):
+        count = detected.get(key)
+        if not overridden and isinstance(count, (int, float)) \
+                and count > 0 and base_v / count > cap:
+            warnings.append(
+                f"Base volume implies {base_v / count:,.0f} {unit}s per "
+                f"{noun} per day ({base_v:,.0f}/day over {count:,.0f} "
+                f"{key}), above a plausible {cap:,}. Volume or footprint "
+                "is overstated; verify both.")
+    huge = 10_000_000 if currency.upper() == "NGN" else 100_000
+    if monthly["base"] >= huge and not warnings:
+        warnings.append(
+            f"Base conservative saving is "
+            f"{money_compact(monthly['base'], currency)}/month, driven "
+            f"by {base_v:,.0f} {unit}s/day. A monthly figure this large "
+            "stands or falls on volume: confirm it, and the geography "
+            "it covers, before quoting.")
+    if spread is not None and spread >= 20:
+        warnings.append(
+            f"Scenario spread is {spread:,.0f}x from low "
+            f"({money_compact(monthly['low'], currency)}/month) to high "
+            f"({money_compact(monthly['high'], currency)}/month) because "
+            "all drivers move together. The headline monthly saving is "
+            "unstable until volume is confirmed; quote the range, not "
+            "the base alone.")
+    return {
+        "status": "warning" if warnings else "ok",
+        "warnings": warnings,
+        "warning": " ".join(warnings),
+        "volume_per_day_range": [low_v, base_v, high_v],
+        "benchmark_volume_per_day_range": [bench_low, bench_base,
+                                           bench_high],
+        "scale_corroborated": corroborated,
+        "scenario_spread_ratio": round(spread, 2) if spread else None,
+        "conservative_monthly_saving": monthly,
+        "note": "Warns only; volume and maths are unchanged.",
+    }
+
+
 # Cost drivers that must be supplied explicitly in the web/API flow.
 # Without them any figure would be invented, so the agent asks instead.
 REQUIRED_COST_INPUTS = ("volume_per_day", "manual_minutes_per_unit",
@@ -1608,6 +1735,9 @@ def _refusal_report(inp: Inputs, classification: dict[str, Any],
         "revenue_sanity": {"status": "unknown",
                            "warning": "No cost model, so no revenue cap "
                                       "check was run."},
+        "volume_sanity": {"status": "unknown", "warnings": [],
+                          "warning": "No cost model, so no volume "
+                                     "sanity check was run."},
         "competitor_compare": {"status": "none", "competitor": None,
                                "note": "No model; competitor compare "
                                        "not run."},
@@ -1773,6 +1903,9 @@ def build_report(inp: Inputs, outside_text: str = "",
     outside_signals = outside_in_signals(combined, research, bool(pages))
     revenue_check = revenue_sanity(outside_signals, model, base_inp.unit,
                                    base_inp.currency)
+    volume_check = volume_sanity(workflow_name, estimates, scenarios,
+                                 outside_signals, base_inp.unit,
+                                 base_inp.currency)
     drivers = estimates["drivers"]
     def _driver_line(name: str, fmt: str = "{:g}") -> str:
         d = drivers[name]
@@ -1816,6 +1949,8 @@ def build_report(inp: Inputs, outside_text: str = "",
                     "competitive set before pitching.")
     if revenue_check["status"] in ("warning", "critical", "unknown"):
         gaps.append("Revenue sanity: " + revenue_check["warning"])
+    if volume_check["status"] == "warning":
+        gaps.append("Volume sanity: " + volume_check["warning"])
     level0 = _level0_fields(inp, pages, outside_text, research)
     comp_compare = competitor_compare(
         combined, (level0["competitors"] or [None])[0],
@@ -1844,6 +1979,7 @@ def build_report(inp: Inputs, outside_text: str = "",
         "evidence_signals": signals,
         "outside_in_signals": outside_signals,
         "revenue_sanity": revenue_check,
+        "volume_sanity": volume_check,
         "competitor_compare": comp_compare,
         **level0,
         "workflow_inference": [
@@ -1877,7 +2013,11 @@ def build_report(inp: Inputs, outside_text: str = "",
         "qualification_questions": [
             f"Confirm the estimated volume: about "
             f"{drivers['volume_per_day']['base']:g} {base_inp.unit}s per "
-            "day, split by channel?",
+            "day, split by channel"
+            + (", and confirm the geography it covers, because the "
+               "volume sanity check flagged this estimate (see "
+               "evidence gaps)?"
+               if volume_check["status"] == "warning" else "?"),
             f"Confirm handling time: about "
             f"{drivers['manual_minutes_per_unit']['base']:g} staff minutes "
             f"per {base_inp.unit} today, end to end?",
@@ -1958,6 +2098,11 @@ def _signal_lines(report: dict[str, Any]) -> list[str]:
     if rev:
         lines.append(f"- Revenue sanity cap [{rev.get('status')}]: "
                      f"{rev.get('warning', '')}")
+    vol = report.get("volume_sanity") or {}
+    if vol:
+        lines.append(f"- Volume sanity [{vol.get('status')}]: "
+                     + (vol.get("warning") or
+                        "volume fits benchmark/scale signals."))
     head = sig.get("headcount") or {}
     lines.append(f"- 3 Headcount/hiring [{head.get('label', '')}]: "
                  f"fetched {head.get('fetched')}; "
@@ -2376,6 +2521,7 @@ def narrative_prompt(report: dict[str, Any]) -> str:
         "estimates": report.get("estimates"),
         "outside_in_signals": report.get("outside_in_signals"),
         "revenue_sanity": report.get("revenue_sanity"),
+        "volume_sanity": report.get("volume_sanity"),
         "competitor_compare": report.get("competitor_compare"),
         "research": {k: (report.get("research") or {}).get(k)
                      for k in ("mode", "summary", "sources", "note")},
@@ -3250,25 +3396,31 @@ form.busy .progress{display:block}
 letter-spacing:.1em;text-transform:uppercase;border:1px solid var(--line);
 border-radius:999px;padding:.32rem .7rem;background:var(--cream)}
 .badge.good{color:var(--good)}.badge.bad{color:var(--bad)}
-.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));
+.metrics{display:grid;
+grid-template-columns:repeat(auto-fit,minmax(min(165px,100%),1fr));
 gap:.8rem;margin-top:1rem}
 .metric{border:1px solid var(--line);border-radius:18px;padding:1rem;
-background:linear-gradient(160deg,#fffdf8,var(--cream));
-transition:transform .3s,box-shadow .3s}
+background:linear-gradient(160deg,#fffdf8,var(--cream));min-width:0;
+overflow:hidden;transition:transform .3s,box-shadow .3s}
 .metric:hover{transform:translateY(-4px);box-shadow:var(--shadow)}
 .metric b{display:block;font-family:'Bricolage Grotesque',sans-serif;
-font-size:clamp(1.35rem,4vw,1.8rem);letter-spacing:-.02em}
-.metric span{color:var(--muted);font-size:.84rem}
-.scenario{display:grid;grid-template-columns:86px 1fr auto;gap:.8rem;
-align-items:center;margin:.65rem 0}
+font-size:clamp(1.05rem,3.4vw,1.8rem);letter-spacing:-.02em;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.metric span{color:var(--muted);font-size:.84rem;overflow-wrap:anywhere}
+.sanity-warning{border:1px solid #e3c2b8;border-left:6px solid var(--bad);
+border-radius:14px;padding:.85rem 1rem;margin-top:1rem;background:#fdf3ef;
+color:#5c2a1e;overflow-wrap:anywhere}
+.scenario{display:grid;grid-template-columns:86px minmax(0,1fr) auto;
+gap:.8rem;align-items:center;margin:.65rem 0}
 .scenario .bar{height:12px;background:var(--cream);border-radius:99px;
-overflow:hidden}
+overflow:hidden;min-width:0}
 .scenario .fill{height:100%;border-radius:99px;min-width:3%;
 background:linear-gradient(90deg,var(--gold),var(--bright));
 animation:rise .9s both}
 .scenario .lab{font-family:'Space Mono',monospace;font-size:.78rem;
 text-transform:uppercase;letter-spacing:.08em}
-.scenario .val{font-weight:700;font-family:'Bricolage Grotesque',sans-serif}
+.scenario .val{font-weight:700;font-family:'Bricolage Grotesque',sans-serif;
+font-size:clamp(.82rem,2.4vw,1rem);white-space:nowrap;text-align:right}
 table{width:100%;border-collapse:collapse;font-size:.93rem}
 th,td{text-align:left;padding:.65rem .5rem;border-bottom:1px solid var(--line);
 vertical-align:top}
@@ -3318,7 +3470,8 @@ vertical-align:.08em}
 margin-top:2.4rem}
 @media(max-width:640px){.steps,.cols,.grid{grid-template-columns:1fr}
 main{padding-top:.8rem}.card{padding:1.1rem}
-.scenario{grid-template-columns:64px 1fr}.scenario .val{grid-column:2}
+.scenario{grid-template-columns:64px minmax(0,1fr)}
+.scenario .val{grid-column:2;text-align:left}
 table{font-size:.86rem}th:nth-child(3),td:nth-child(3){display:none}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;
 transition:none!important}html{scroll-behavior:auto}}
@@ -3580,10 +3733,24 @@ def render_result_html(report: dict[str, Any]) -> str:
                  m["conservative_saving_per_unit"]),
                 ("Conservative saving / month",
                  m["conservative_monthly_saving"])):
-            parts.append(f"<div class='metric'><b>{esc(money(value, cur))}</b>"
-                         f"<span>{esc(label)}</span></div>")
-        parts.append("</div><p class='hint'>Independently estimated drivers, "
-                     "50% haircut applied. Not company data.</p>")
+            exact = money(value, cur)
+            parts.append(
+                f"<div class='metric'><b title='{esc(exact)}' "
+                f"aria-label='{esc(label)}: {esc(exact)}'>"
+                f"{esc(money_compact(value, cur))}</b>"
+                f"<span>{esc(label)}</span></div>")
+        parts.append(
+            "</div><p class='hint'>Independently estimated drivers, "
+            "50% haircut applied. Not company data. Exact base "
+            "conservative saving: "
+            f"{esc(money(m['conservative_monthly_saving'], cur))}/month "
+            "(cards show compact figures; hover for exact).</p>")
+        vol = report.get("volume_sanity") or {}
+        if vol.get("status") == "warning":
+            parts.append(
+                "<div class='sanity-warning' role='alert'><b>Volume "
+                "sanity warning.</b> "
+                f"{esc(str(vol.get('warning', '')))}</div>")
         if scen:
             top = max(scen[s]["conservative_monthly_saving"]
                       for s in ("low", "base", "high")) or 1
@@ -3591,11 +3758,13 @@ def render_result_html(report: dict[str, Any]) -> str:
             for label in ("low", "base", "high"):
                 value = scen[label]["conservative_monthly_saving"]
                 width = max(3, round(100 * value / top))
+                exact = money(value, cur)
                 parts.append(
                     f"<div class='scenario'><span class='lab'>{label}</span>"
                     f"<span class='bar'><span class='fill' "
                     f"style='display:block;width:{width}%'></span></span>"
-                    f"<span class='val'>{esc(money(value, cur))}</span></div>")
+                    f"<span class='val' title='{esc(exact)} per month'>"
+                    f"{esc(money_compact(value, cur))}</span></div>")
         parts.append("</section>")
         estimates = report.get("estimates") or {}
         if estimates.get("drivers"):

@@ -1534,3 +1534,141 @@ class QuotaCacheTests(CacheClearingTestCase):
             os.environ["COST_OPS_CACHE_TTL_SECONDS"] = "0"
             agent.gemini_research("Glovo")
             self.assertEqual(len(calls), 4)
+
+
+class CompactMoneyAndVolumeSanityTests(CacheClearingTestCase):
+    """Screenshot bug: ₦22,100,000.00 overflowed its metric card."""
+
+    def test_money_compact_screenshot_figures(self):
+        from agent import money_compact
+        self.assertEqual(money_compact(22_100_000, "NGN"), "₦22.1m")
+        self.assertEqual(money_compact(302_250_000, "NGN"), "₦302.25m")
+        self.assertEqual(money_compact(574_166.67, "NGN"), "₦574.17k")
+        self.assertEqual(money_compact(1_000_000, "NGN"), "₦1m")
+        self.assertEqual(money_compact(999_999, "NGN"), "₦1m")
+        self.assertEqual(money_compact(2_500_000_000, "NGN"), "₦2.5bn")
+        self.assertEqual(money_compact(-22_100_000, "NGN"), "-₦22.1m")
+        self.assertEqual(money_compact(22_100_000, "USD"), "$22.1m")
+        # Small per-unit figures keep full precision.
+        self.assertEqual(money_compact(453.33, "NGN"), "₦453.33")
+        self.assertEqual(money_compact(99_999, "NGN"), "₦99,999.00")
+
+    def _huge_report(self):
+        import agent
+        research = {
+            "mode": "knowledge_unverified", "provider": "gemini-direct",
+            "identified": True, "operational": True,
+            "workflow_type": "food", "unit": "order", "website": "",
+            "summary": "Large food delivery platform.",
+            "evidence": [], "competitors": [], "scale_signals": [],
+            "sources": [], "note": "UNVERIFIED.",
+            "estimates": {
+                "volume_per_day": {"range": [2000, 20000, 60000],
+                                   "rationale": "global scale"},
+                "manual_minutes_per_unit": {"range": [3, 5, 9]},
+                "target_minutes_per_unit": {"range": [1.5, 2.5, 5]},
+                "wage_per_hour": {"range": [1200, 2000, 3500]},
+                "failure_rate": {"range": [0.03, 0.06, 0.12]},
+                "cost_per_failure": {"range": [800, 1500, 3000]},
+            },
+        }
+        return agent.process_request(
+            {"brand": "Glovo",
+             "notes": "Food restaurant menu order delivery rider"},
+            researcher=lambda *a: research)
+
+    def test_huge_volume_warns_and_cards_are_compact(self):
+        import agent
+        report = self._huge_report()
+        self.assertEqual(report["status"], "modelled")
+        vol = report["volume_sanity"]
+        self.assertEqual(vol["status"], "warning")
+        self.assertGreater(
+            report["cost_model"]["conservative_monthly_saving"],
+            10_000_000)
+        self.assertTrue(any("benchmark high" in w
+                            for w in vol["warnings"]))
+        self.assertTrue(any("Volume sanity" in g
+                            for g in report["evidence_gaps"]))
+        self.assertIn("geography",
+                      report["qualification_questions"][0])
+        page = agent.render_result_html(report)
+        # Compact label in the card, exact figure still present.
+        self.assertIn(
+            agent.money_compact(
+                report["cost_model"]["conservative_monthly_saving"],
+                "NGN"), page)
+        self.assertIn(
+            agent.money(
+                report["cost_model"]["conservative_monthly_saving"],
+                "NGN"), page)
+        self.assertIn("Volume sanity warning", page)
+        self.assertIn("clamp(1.05rem,3.4vw,1.8rem)", page)
+        self.assertIn("minmax(min(165px,100%),1fr)", page)
+        self.assertIn("minmax(0,1fr) auto", page)
+        self.assertIn("text-overflow:ellipsis", page)
+        md = agent.render_markdown(report)
+        self.assertIn("Volume sanity [warning]", md)
+        json.dumps(report)
+
+    def test_screenshot_scenario_spread_warns(self):
+        from agent import volume_sanity
+        estimates = {"drivers": {"volume_per_day": {
+            "low": 100, "base": 500, "high": 1500,
+            "overridden": False}}}
+        scenarios = {
+            "low": {"conservative_monthly_saving": 574_166.67},
+            "base": {"conservative_monthly_saving": 22_100_000},
+            "high": {"conservative_monthly_saving": 302_250_000},
+        }
+        vol = volume_sanity("food", estimates, scenarios,
+                            {"scale": {"signals": [], "detected": {}}},
+                            "order", "NGN")
+        self.assertEqual(vol["status"], "warning")
+        self.assertGreater(vol["scenario_spread_ratio"], 500)
+        self.assertTrue(any("526x" in w or "Scenario spread" in w
+                            for w in vol["warnings"]))
+        self.assertTrue(any("₦302.25m" in w for w in vol["warnings"]))
+
+    def test_normal_volume_no_warning_and_override_not_flagged(self):
+        from agent import volume_sanity
+        scenarios = {
+            "low": {"conservative_monthly_saving": 100_000},
+            "base": {"conservative_monthly_saving": 500_000},
+            "high": {"conservative_monthly_saving": 1_500_000},
+        }
+        normal = {"drivers": {"volume_per_day": {
+            "low": 100, "base": 500, "high": 1500,
+            "overridden": False}}}
+        vol = volume_sanity("food", normal, scenarios,
+                            {"scale": {"signals": [], "detected": {}}},
+                            "order", "NGN")
+        self.assertEqual(vol["status"], "ok")
+        # A user-supplied volume is their known figure: no benchmark
+        # warning even when it dwarfs the benchmark.
+        override = {"drivers": {"volume_per_day": {
+            "low": 20000, "base": 20000, "high": 20000,
+            "overridden": True}}}
+        vol = volume_sanity("food", override, scenarios,
+                            {"scale": {"signals": [], "detected": {}}},
+                            "order", "NGN")
+        self.assertFalse(any("benchmark high" in w
+                             for w in vol["warnings"]))
+
+    def test_volume_vs_footprint_warns(self):
+        from agent import volume_sanity
+        estimates = {"drivers": {"volume_per_day": {
+            "low": 1000, "base": 5000, "high": 9000,
+            "overridden": False}}}
+        scenarios = {
+            "low": {"conservative_monthly_saving": 100_000},
+            "base": {"conservative_monthly_saving": 500_000},
+            "high": {"conservative_monthly_saving": 900_000},
+        }
+        vol = volume_sanity(
+            "food", estimates, scenarios,
+            {"scale": {"signals": [{"signal": "10 riders"}],
+                       "detected": {"riders": 10}}},
+            "order", "NGN")
+        self.assertTrue(any("per rider per day" in w
+                            for w in vol["warnings"]))
